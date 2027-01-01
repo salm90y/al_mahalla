@@ -229,6 +229,15 @@ fun Ps1GamesRoomScreen(
     val needMirrorFramesUntilMs = remember(roomId) { AtomicLong(0L) }
     val isGameRunningRef = remember(roomId) { AtomicBoolean(false) }
     val runningGameIdRef = remember(roomId) { AtomicReference("") }
+    val localInputSeqRef = remember(roomId) { AtomicLong(0L) }
+    val lastRemoteP1SeqRef = remember(roomId) { AtomicLong(0L) }
+    val lastRemoteP2SeqRef = remember(roomId) { AtomicLong(0L) }
+    val lastRemoteP1AtMsRef = remember(roomId) { AtomicLong(0L) }
+    val lastRemoteP2AtMsRef = remember(roomId) { AtomicLong(0L) }
+    val liveRttMsRef = remember(roomId) { AtomicLong(0L) }
+    val lastAppliedStateIdRef = remember(roomId) { AtomicReference("") }
+    val hasInputSinceSnapshotRef = remember(roomId) { AtomicBoolean(false) }
+    val isBinaryStateDownloadInFlightRef = remember(roomId) { AtomicBoolean(false) }
     val hostSurfaceRef = remember(roomId) { arrayOfNulls<WeakReference<GameSurfaceView>>(1) }
     val syncSocketHolder = remember(roomId) { arrayOfNulls<MoviesSyncWebSocket>(1) }
 
@@ -479,30 +488,42 @@ fun Ps1GamesRoomScreen(
                     hostMode -> 1
                     else -> 0
                 }
+                // Dead-man safety: release stuck remote inputs if peer dropped packet/disconnected >2.5s ago
+                val nowInputMs = System.currentTimeMillis()
+                val safeRemoteP1 = if (remoteP1MaskRef.get() != 0 && (nowInputMs - lastRemoteP1AtMsRef.get()) > 2500L) {
+                    remoteP1MaskRef.set(0); 0
+                } else remoteP1MaskRef.get()
+                val safeRemoteP2 = if (remoteP2MaskRef.get() != 0 && (nowInputMs - lastRemoteP2AtMsRef.get()) > 2500L) {
+                    remoteP2MaskRef.set(0); 0
+                } else remoteP2MaskRef.get()
+
                 val p1Mask: Int
                 val p2Mask: Int
                 when (effectiveSendSlot) {
                     1 -> {
                         p1Mask = localMask
-                        p2Mask = remoteP2MaskRef.get()
+                        p2Mask = safeRemoteP2
                     }
                     2 -> {
-                        p1Mask = remoteP1MaskRef.get()
+                        p1Mask = safeRemoteP1
                         p2Mask = localMask
                     }
                     else -> {
-                        p1Mask = remoteP1MaskRef.get()
-                        p2Mask = remoteP2MaskRef.get()
+                        p1Mask = safeRemoteP1
+                        p2Mask = safeRemoteP2
                     }
                 }
 
-                // Instant change-driven relay + low-frequency heartbeat while buttons are held
+                // Instant change-driven monotonic relay + low-frequency hold heartbeat
                 if (effectiveSendSlot == 1 || effectiveSendSlot == 2) {
-                    val shouldSend = (localMask != lastSentMask) || (localMask != 0 && (frameIdx - heartbeatTick) >= 8L)
+                    val changed = localMask != lastSentMask
+                    val shouldSend = changed || (localMask != 0 && (frameIdx - heartbeatTick) >= 6L)
                     if (shouldSend) {
                         lastSentMask = localMask
                         heartbeatTick = frameIdx
-                        syncSocketHolder[0]?.sendNetplayInput(effectiveSendSlot, localMask, frameIdx)
+                        if (changed) hasInputSinceSnapshotRef.set(true)
+                        val seq = localInputSeqRef.incrementAndGet()
+                        syncSocketHolder[0]?.sendNetplayInput(effectiveSendSlot, localMask, frameIdx, seq)
                     }
                 }
 
@@ -540,48 +561,68 @@ fun Ps1GamesRoomScreen(
     }
 
     fun sendHostStateSnapshot(targetUserId: String = "", force: Boolean = false) {
-        val gId = runningGameId ?: return
-        if (!isHostRef.get() || !isGameRunningRef.get()) return
-        // Play! PS2 savestates are too large for WS and trigger unsafe off-thread GL access
-        if (coreManager.getLoadedCoreId().equals("ps2", ignoreCase = true)) return
+        val gId = runningGameIdRef.get().ifBlank { runningGameId.orEmpty() }
+        if (gId.isBlank() || !isHostRef.get() || !isGameRunningRef.get()) return
+        // Play! PS2 savestates are too large and invoke GL FlushMailBox off EGL thread -> keep live visual mirror instead
+        if (coreManager.getLoadedCoreId().equals("ps2", ignoreCase = true)) {
+            needMirrorFramesUntilMs.set(System.currentTimeMillis() + 15_000L)
+            return
+        }
         val nowMs = System.currentTimeMillis()
         val prevMs = lastHostSnapshotMsRef.get()
         val prevTarget = lastHostSnapshotTargetRef.get()
         val isNewGuest = targetUserId.isNotBlank() && !targetUserId.equals(prevTarget, ignoreCase = true)
         val minCooldown = when {
             force -> 0L
-            isNewGuest -> 900L // Never drop a second late-joining guest!
-            else -> 3200L
+            isNewGuest -> 800L // Never drop a late-joining guest!
+            else -> 2800L
         }
         if ((nowMs - prevMs) < minCooldown) return
         if (!isSnapshotInFlightRef.compareAndSet(false, true)) return
         lastHostSnapshotMsRef.set(nowMs)
         lastHostSnapshotTargetRef.set(targetUserId)
+        val capturedFrame = emuFrameCounter.get()
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val rawState = NativeCoreBridge.safeSaveState()
                 if (rawState == null || rawState.isEmpty()) {
-                    // Fallback: enable live PixelCopy mirror frames for guests when core savestate is unavailable
                     needMirrorFramesUntilMs.set(System.currentTimeMillis() + 15_000L)
                     return@launch
                 }
                 val crc = CRC32().apply { update(rawState) }.value
+                val crcHex = java.lang.Long.toHexString(crc)
                 val baos = ByteArrayOutputStream()
                 GZIPOutputStream(baos).use { gz -> gz.write(rawState) }
                 val compressed = baos.toByteArray()
-                if (compressed.isEmpty() || compressed.size > 2_800_000) {
-                    // Heavy PS1 savestate exceeded safe WS limit -> activate live visual mirror frames automatically
+                if (compressed.isEmpty() || compressed.size > 12_000_000) {
                     needMirrorFramesUntilMs.set(System.currentTimeMillis() + 15_000L)
                     return@launch
                 }
-                val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
-                syncSocketHolder[0]?.sendNetplayStateSync(
+                hasInputSinceSnapshotRef.set(false)
+                // Always upload raw binary snapshot to DO RAM hub (bypasses Cloudflare's 1 MiB WS frame limit & enables instant late-join!)
+                syncSocketHolder[0]?.uploadBinaryNetplayState(
                     gameId = gId,
-                    stateBase64 = b64,
+                    compressedBytes = compressed,
                     isGzipped = true,
-                    frameSeq = emuFrameCounter.get(),
+                    frameSeq = capturedFrame,
+                    crc32Hex = crcHex,
                     targetUserId = targetUserId
-                )
+                ) { ok ->
+                    if (!ok && compressed.size > 420_000) {
+                        needMirrorFramesUntilMs.set(System.currentTimeMillis() + 15_000L)
+                    }
+                }
+                // Dual-path fast lane: tiny cores (<= 420KB compressed) also fly over WS directly in <30ms!
+                if (compressed.size <= 420_000) {
+                    val b64 = Base64.encodeToString(compressed, Base64.NO_WRAP)
+                    syncSocketHolder[0]?.sendNetplayStateSync(
+                        gameId = gId,
+                        stateBase64 = b64,
+                        isGzipped = true,
+                        frameSeq = capturedFrame,
+                        targetUserId = targetUserId
+                    )
+                }
                 lastAppliedCrcRef.set(crc)
             } catch (_: Throwable) {
             } finally {
@@ -590,10 +631,18 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    // Host authoritative lightweight clock heartbeat every 250ms (zero storage, zero hitching!)
-    // Savestates are ONLY sent on start/pause/restart/join/real-resync instead of hammering every 2s.
+    // Live RTT calibration ping every 3 seconds (measures real network round-trip time!)
+    LaunchedEffect(roomId) {
+        while (true) {
+            syncSocketHolder[0]?.sendSyncPing()
+            delay(3000)
+        }
+    }
+
+    // Host authoritative lightweight clock heartbeat every 250ms + periodic silent drift auto-heal every ~6s
     LaunchedEffect(isGameRunning, isHost, runningGameId) {
         if (!isGameRunning || !isHost) return@LaunchedEffect
+        var tick = 0
         while (isGameRunning && isHost) {
             val gId = runningGameIdRef.get()
             if (gId.isNotBlank()) {
@@ -603,7 +652,14 @@ fun Ps1GamesRoomScreen(
                     isRunning = true,
                     isPaused = isGamePausedRef.get()
                 )
+                // Periodic soft drift auto-heal only when active inputs happened (zero idle hitch!)
+                if (tick > 0 && tick % 24 == 0 && hasInputSinceSnapshotRef.get() &&
+                    !coreManager.getLoadedCoreId().equals("ps2", ignoreCase = true)
+                ) {
+                    sendHostStateSnapshot(force = false)
+                }
             }
+            tick++
             delay(250)
         }
     }
@@ -678,18 +734,25 @@ fun Ps1GamesRoomScreen(
         }
     }
 
-    fun applyIncomingStateSnapshot(gameId: String, stateBase64: String, isGzipped: Boolean, frameSeq: Long) {
+    fun isSameActiveGame(incomingGameId: String): Boolean {
+        if (incomingGameId.isBlank()) return false
+        val runningId = runningGameIdRef.get()
+        if (runningId == incomingGameId) return true
+        val remoteId = syncedRemoteGame?.id.orEmpty()
+        if (remoteId.isNotBlank() && remoteId == incomingGameId) return true
+        return false
+    }
+
+    fun applyRawCompressedStateBytes(gameId: String, compressedBytes: ByteArray, isGzipped: Boolean, frameSeq: Long, stateId: String = "") {
         if (isHostRef.get()) return
-        if (!isGameRunningRef.get() || runningGameIdRef.get() != gameId) return
-        // Avoid piling up multiple heavy savestate decodes/reloads concurrently
+        if (!isGameRunningRef.get() || !isSameActiveGame(gameId)) return
         if (!isApplyingStateRef.compareAndSet(false, true)) return
         coroutineScope.launch(Dispatchers.IO) {
             try {
-                // Skip redundant heavy unserialize if already smoothly locked and drift is small
                 val nowMs = System.currentTimeMillis()
                 val prevFrame = emuFrameCounter.get()
                 val drift = if (frameSeq > 0L) kotlin.math.abs(prevFrame - frameSeq) else 0L
-                val mustForce = forceNextStateSyncRef.getAndSet(false) || !hasExactStateSync || drift > 45L
+                val mustForce = forceNextStateSyncRef.get() || !hasExactStateSync || drift > 30L
                 if (!mustForce) {
                     if (frameSeq > 0L) {
                         hostFrameRef.set(frameSeq)
@@ -697,28 +760,30 @@ fun Ps1GamesRoomScreen(
                     }
                     return@launch
                 }
-
-                val encoded = Base64.decode(stateBase64, Base64.DEFAULT)
                 val rawBytes = if (isGzipped) {
-                    GZIPInputStream(ByteArrayInputStream(encoded)).use { it.readBytes() }
+                    GZIPInputStream(ByteArrayInputStream(compressedBytes)).use { it.readBytes() }
                 } else {
-                    encoded
+                    compressedBytes
                 }
                 if (rawBytes.isEmpty()) return@launch
                 val incomingCrc = CRC32().apply { update(rawBytes) }.value
                 if (incomingCrc == lastAppliedCrcRef.get() && hasExactStateSync) {
+                    forceNextStateSyncRef.set(false)
+                    if (stateId.isNotBlank()) lastAppliedStateIdRef.set(stateId)
                     if (frameSeq > 0L) {
                         hostFrameRef.set(frameSeq)
                         hostFrameReceivedAtMs.set(System.currentTimeMillis())
                     }
                     return@launch
                 }
-                val isLargeJump = !hasExactStateSync || (frameSeq > 0L && drift > 24L)
+                val isLargeJump = !hasExactStateSync || (frameSeq > 0L && drift > 20L)
                 isSyncingStateRef.set(true)
                 try {
                     val ok = NativeCoreBridge.safeLoadState(rawBytes)
                     if (ok) {
+                        forceNextStateSyncRef.set(false)
                         lastAppliedCrcRef.set(incomingCrc)
+                        if (stateId.isNotBlank()) lastAppliedStateIdRef.set(stateId)
                         if (frameSeq > 0L) {
                             emuFrameCounter.set(frameSeq)
                             hostFrameRef.set(frameSeq)
@@ -727,10 +792,11 @@ fun Ps1GamesRoomScreen(
                         if (isLargeJump) {
                             NativeCoreBridge.safeResetAudio()
                         }
+                        val rttNow = liveRttMsRef.get()
                         withContext(Dispatchers.Main) {
                             hasExactStateSync = true
                             mirrorFrameBitmap = null
-                            syncStatusLabel = "متزامن تماماً مع المضيف ✓"
+                            syncStatusLabel = if (rttNow > 0L) "متزامن لحظياً ✓ • ${rttNow}ms" else "متزامن لحظياً مع المضيف ✓"
                         }
                     }
                 } finally {
@@ -740,6 +806,30 @@ fun Ps1GamesRoomScreen(
                 isSyncingStateRef.set(false)
             } finally {
                 isApplyingStateRef.set(false)
+            }
+        }
+    }
+
+    fun applyIncomingStateSnapshot(gameId: String, stateBase64: String, isGzipped: Boolean, frameSeq: Long) {
+        if (isHostRef.get()) return
+        if (!isGameRunningRef.get() || !isSameActiveGame(gameId)) return
+        val encoded = runCatching { Base64.decode(stateBase64, Base64.DEFAULT) }.getOrNull() ?: return
+        applyRawCompressedStateBytes(gameId, encoded, isGzipped, frameSeq)
+    }
+
+    fun fetchAndApplyBinaryState(gameId: String, stateId: String, frameSeq: Long, crc32Hex: String) {
+        if (isHostRef.get()) return
+        if (!isGameRunningRef.get() || !isSameActiveGame(gameId)) return
+        if (stateId.isNotBlank() && stateId == lastAppliedStateIdRef.get() && hasExactStateSync) return
+        val crcVal = runCatching { java.lang.Long.parseLong(crc32Hex, 16) }.getOrDefault(-1L)
+        if (crcVal > 0L && crcVal == lastAppliedCrcRef.get() && hasExactStateSync) return
+        if (!isBinaryStateDownloadInFlightRef.compareAndSet(false, true)) return
+        syncSocketHolder[0]?.downloadBinaryNetplayState(stateId) { ok, respGameId, respFrame, _, isGzip, bytes ->
+            isBinaryStateDownloadInFlightRef.set(false)
+            if (ok && bytes != null && bytes.isNotEmpty()) {
+                val targetGameId = respGameId.ifBlank { gameId }
+                val targetFrame = if (respFrame > 0L) respFrame else frameSeq
+                applyRawCompressedStateBytes(targetGameId, bytes, isGzip, targetFrame, stateId)
             }
         }
     }
@@ -959,7 +1049,15 @@ fun Ps1GamesRoomScreen(
                 selectedGame = effectiveGame
                 emuFrameCounter.set(0L)
                 runningGameId = effectiveGame.id
+                runningGameIdRef.set(effectiveGame.id)
                 isGameRunning = true
+                isGameRunningRef.set(true)
+                if (!isHostRef.get()) {
+                    hasExactStateSync = false
+                    forceNextStateSyncRef.set(true)
+                    lastAppliedCrcRef.set(-1L)
+                    lastAppliedStateIdRef.set("")
+                }
                 if (emulatorConfig.audioEnabled) {
                     audioPlayer.setVolume(if (isGameMuted) 0f else gameVolume)
                     audioPlayer.setMuted(isGameMuted)
@@ -1036,9 +1134,11 @@ fun Ps1GamesRoomScreen(
                             }
                         }
                     } else {
-                        syncStatusLabel = "جاري المزامنة مع المضيف..."
+                        syncStatusLabel = "جاري المزامنة الفورية مع المضيف..."
                         coroutineScope.launch {
-                            delay(350)
+                            delay(250)
+                            // Immediately grab latest binary snapshot from DO hub if already published!
+                            fetchAndApplyBinaryState(effectiveGame.id, "", 0L, "")
                             syncSocketHolder[0]?.requestNetplayResync()
                             syncSocketHolder[0]?.requestNetplayMirror()
                         }
@@ -1291,12 +1391,19 @@ fun Ps1GamesRoomScreen(
         )
         val prevRemoteId = syncedRemoteGame?.id
         syncedRemoteGame = remoteGame
-        // If Host switched to a different game, cancel stale auto-download so old game never overrides the new one
+        // If Host switched to a different game, cancel stale auto-download and reset exact sync lock!
         if (!prevRemoteId.isNullOrBlank() && prevRemoteId != gameId) {
             activeDownloadCalls[prevRemoteId]?.cancel()
             activeDownloadCalls.remove(prevRemoteId)
             downloadProgressMap.remove(prevRemoteId)
             downloadBytesMap.remove(prevRemoteId)
+            hasExactStateSync = false
+            forceNextStateSyncRef.set(true)
+            lastAppliedCrcRef.set(-1L)
+            lastAppliedStateIdRef.set("")
+            lastRemoteP1SeqRef.set(0L)
+            lastRemoteP2SeqRef.set(0L)
+            mirrorFrameBitmap = null
         }
         val localMatch = downloadedGames.firstOrNull {
             it.id == gameId ||
@@ -1547,6 +1654,39 @@ fun Ps1GamesRoomScreen(
             onNetplayNeedMirrorReceived = { _ ->
                 if (isHostRef.get()) {
                     needMirrorFramesUntilMs.set(System.currentTimeMillis() + 12_000L)
+                }
+            },
+            onNetplayStateReadyReceived = { gId, stateId, fSeq, crc32Hex, _, _, _ ->
+                fetchAndApplyBinaryState(gId, stateId, fSeq, crc32Hex)
+            },
+            onNetplayInputSeqReceived = { senderId, slot, mask, _, inputSeq ->
+                if (!senderId.equals(currentUserId, ignoreCase = true)) {
+                    val nowMs = System.currentTimeMillis()
+                    if (slot == 1) {
+                        val prevSeq = lastRemoteP1SeqRef.get()
+                        if (inputSeq <= 0L || inputSeq >= prevSeq || (prevSeq - inputSeq) > 10_000L) {
+                            if (inputSeq > 0L) lastRemoteP1SeqRef.set(inputSeq)
+                            lastRemoteP1AtMsRef.set(nowMs)
+                            if (remoteP1MaskRef.getAndSet(mask) != mask) hasInputSinceSnapshotRef.set(true)
+                        }
+                    } else if (slot == 2) {
+                        val prevSeq = lastRemoteP2SeqRef.get()
+                        if (inputSeq <= 0L || inputSeq >= prevSeq || (prevSeq - inputSeq) > 10_000L) {
+                            if (inputSeq > 0L) lastRemoteP2SeqRef.set(inputSeq)
+                            lastRemoteP2AtMsRef.set(nowMs)
+                            if (remoteP2MaskRef.getAndSet(mask) != mask) hasInputSinceSnapshotRef.set(true)
+                        }
+                    }
+                }
+            },
+            onSyncPongReceived = { rttMs, _ ->
+                liveRttMsRef.set(rttMs)
+                if (!isHostRef.get() && hasExactStateSync && isGameRunningRef.get()) {
+                    coroutineScope.launch(Dispatchers.Main) {
+                        if (!isGamePausedRef.get()) {
+                            syncStatusLabel = "متزامن لحظياً ✓ • ${rttMs}ms"
+                        }
+                    }
                 }
             }
         )

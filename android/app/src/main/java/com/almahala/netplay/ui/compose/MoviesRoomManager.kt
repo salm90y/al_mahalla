@@ -555,7 +555,24 @@ class MoviesSyncWebSocket(
         timeScale: Float,
         enabled: Boolean,
         isEmbeddedHls: Boolean
-    ) -> Unit)? = null
+    ) -> Unit)? = null,
+    private val onNetplayStateReadyReceived: ((
+        gameId: String,
+        stateId: String,
+        frameSeq: Long,
+        crc32: String,
+        sizeBytes: Long,
+        isGzipped: Boolean,
+        hostId: String
+    ) -> Unit)? = null,
+    private val onNetplayInputSeqReceived: ((
+        senderId: String,
+        playerSlot: Int,
+        mask: Int,
+        frameSeq: Long,
+        inputSeq: Long
+    ) -> Unit)? = null,
+    private val onSyncPongReceived: ((rttMs: Long, serverTimeMs: Long) -> Unit)? = null
 ) {
     @Volatile var lastNetplayGameSenderId: String = ""
         private set
@@ -632,6 +649,14 @@ class MoviesSyncWebSocket(
                     }
 
                     when (obj.optString("type")) {
+                        "sync_pong" -> {
+                            val sentAt = obj.optLong("clientSentAt", 0L)
+                            val srvTime = obj.optLong("serverTime", 0L)
+                            if (sentAt > 0L) {
+                                val rtt = (System.currentTimeMillis() - sentAt).coerceIn(0L, 10_000L)
+                                onSyncPongReceived?.invoke(rtt, srvTime)
+                            }
+                        }
                         "presence" -> {
                             val uId = obj.optString("userId", "")
                             val uName = obj.optString("username", "")
@@ -762,8 +787,13 @@ class MoviesSyncWebSocket(
                             val slot = obj.optInt("playerSlot", 0)
                             val mask = obj.optInt("mask", 0)
                             val frameSeq = obj.optLong("frameSeq", 0L)
+                            val inputSeq = obj.optLong("inputSeq", 0L)
                             if (slot == 1 || slot == 2) {
-                                onNetplayInputReceived?.invoke(senderId, slot, mask, frameSeq)
+                                if (onNetplayInputSeqReceived != null) {
+                                    onNetplayInputSeqReceived.invoke(senderId, slot, mask, frameSeq, inputSeq)
+                                } else {
+                                    onNetplayInputReceived?.invoke(senderId, slot, mask, frameSeq)
+                                }
                             }
                         }
                         "netplay_game" -> {
@@ -805,6 +835,18 @@ class MoviesSyncWebSocket(
                             val hostId = obj.optString("hostId", senderId)
                             if (gameId.isNotBlank() && stateB64.isNotBlank()) {
                                 onNetplayStateSyncReceived?.invoke(gameId, stateB64, isGzip, frameSeq, hostId)
+                            }
+                        }
+                        "netplay_state_ready" -> {
+                            val gameId = obj.optString("gameId", "")
+                            val stateId = obj.optString("stateId", "")
+                            val frameSeq = obj.optLong("frameSeq", 0L)
+                            val crc32 = obj.optString("crc32", "")
+                            val sizeBytes = obj.optLong("sizeBytes", 0L)
+                            val isGzip = obj.optBoolean("isGzipped", true)
+                            val hostId = obj.optString("hostId", senderId)
+                            if (gameId.isNotBlank() && stateId.isNotBlank()) {
+                                onNetplayStateReadyReceived?.invoke(gameId, stateId, frameSeq, crc32, sizeBytes, isGzip, hostId)
                             }
                         }
                         "netplay_slot_req" -> {
@@ -1134,7 +1176,18 @@ class MoviesSyncWebSocket(
         safeSend(payload)
     }
 
-    fun sendNetplayInput(playerSlot: Int, mask: Int, frameSeq: Long) {
+    fun sendSyncPing() {
+        if (!isSocketOpen) return
+        try {
+            val payload = JSONObject().apply {
+                put("type", "sync_ping")
+                put("clientSentAt", System.currentTimeMillis())
+            }
+            webSocket?.send(payload.toString())
+        } catch (_: Exception) {}
+    }
+
+    fun sendNetplayInput(playerSlot: Int, mask: Int, frameSeq: Long, inputSeq: Long = 0L) {
         // Hot path: never queue stale inputs while socket is closed
         if (isStealthMode || !isSocketOpen) return
         if (playerSlot != 1 && playerSlot != 2) return
@@ -1146,6 +1199,7 @@ class MoviesSyncWebSocket(
                 put("playerSlot", playerSlot)
                 put("mask", mask)
                 put("frameSeq", frameSeq)
+                if (inputSeq > 0L) put("inputSeq", inputSeq)
             }
             webSocket?.send(payload.toString())
         } catch (_: Exception) {}
@@ -1251,6 +1305,94 @@ class MoviesSyncWebSocket(
             }
             webSocket?.send(payload.toString())
         } catch (_: Exception) {}
+    }
+
+    fun uploadBinaryNetplayState(
+        gameId: String,
+        compressedBytes: ByteArray,
+        isGzipped: Boolean,
+        frameSeq: Long,
+        crc32Hex: String,
+        targetUserId: String = "",
+        onResult: ((Boolean) -> Unit)? = null
+    ) {
+        if (isStealthMode || compressedBytes.isEmpty()) {
+            onResult?.invoke(false)
+            return
+        }
+        val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val url = "$baseUrl/api/netplay/state/${Uri.encode(cleanRoomId)}"
+        val myId = CloudflareClient.getCurrentUserId(context)
+        val token = CloudflareClient.getAuthToken(context)
+        val body = compressedBytes.toRequestBody("application/octet-stream".toMediaType())
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(body)
+            .addHeader("X-Game-Id", gameId)
+            .addHeader("X-Frame-Seq", frameSeq.toString())
+            .addHeader("X-Crc32", crc32Hex)
+            .addHeader("X-Gzipped", if (isGzipped) "true" else "false")
+            .addHeader("X-Host-Id", myId)
+        if (targetUserId.isNotBlank()) {
+            reqBuilder.addHeader("X-Target-User-Id", targetUserId)
+        }
+        if (!token.isNullOrBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        client.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onResult?.invoke(false)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val ok = response.use { it.isSuccessful }
+                onResult?.invoke(ok)
+            }
+        })
+    }
+
+    fun downloadBinaryNetplayState(
+        stateId: String = "",
+        onResult: (ok: Boolean, gameId: String, frameSeq: Long, crc32Hex: String, isGzipped: Boolean, bytes: ByteArray?) -> Unit
+    ) {
+        val cleanRoomId = roomId.ifBlank { "global_movies_lobby" }
+        val baseUrl = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val qs = if (stateId.isNotBlank()) "?stateId=${Uri.encode(stateId)}" else ""
+        val url = "$baseUrl/api/netplay/state/${Uri.encode(cleanRoomId)}$qs"
+        val token = CloudflareClient.getAuthToken(context)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+        if (!token.isNullOrBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer $token")
+        }
+        val req = reqBuilder.build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onResult(false, "", 0L, "", true, null)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        onResult(false, "", 0L, "", true, null)
+                        return
+                    }
+                    val bytes = runCatching { resp.body?.bytes() }.getOrNull()
+                    if (bytes == null || bytes.isEmpty()) {
+                        onResult(false, "", 0L, "", true, null)
+                        return
+                    }
+                    val gameId = runCatching {
+                        java.net.URLDecoder.decode(resp.header("X-Game-Id").orEmpty(), "UTF-8")
+                    }.getOrDefault(resp.header("X-Game-Id").orEmpty())
+                    val frameSeq = resp.header("X-Frame-Seq")?.toLongOrNull() ?: 0L
+                    val crcHex = resp.header("X-Crc32").orEmpty()
+                    val isGzip = resp.header("X-Gzipped") != "false"
+                    onResult(true, gameId, frameSeq, crcHex, isGzip, bytes)
+                }
+            }
+        })
     }
 
     fun disconnect() {

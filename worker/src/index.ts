@@ -89,6 +89,16 @@ export class ChatRoomDO {
     jpegBase64: string;
     updatedAt: number;
   } | null = null;
+  latestNetplayState: {
+    stateId: string;
+    gameId: string;
+    frameSeq: number;
+    crc32: string;
+    isGzipped: boolean;
+    hostId: string;
+    bytes: Uint8Array;
+    updatedAt: number;
+  } | null = null;
   netplayModIds: Set<string> = new Set();
   roomHostId: string = "";
 
@@ -188,6 +198,7 @@ export class ChatRoomDO {
       this.currentGame = null;
       this.playerSlots = null;
       this.lastNetplayFrame = null;
+      this.latestNetplayState = null;
       this.authorizedUserIds.clear();
       this.netplayModIds.clear();
       this.persistVideoState(true);
@@ -197,6 +208,116 @@ export class ChatRoomDO {
       }
       this.sessions.clear();
       return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url.pathname === "/netplay/state" && request.method === "POST") {
+      try {
+        const senderId = String(request.headers.get("X-Sender-Id") || "").trim();
+        const senderName = String(request.headers.get("X-Sender-Name") || "").trim();
+        const senderLow = senderId.toLowerCase();
+        const senderNameLow = senderName.toLowerCase();
+        const roomHostLow = String(this.roomHostId || "").toLowerCase();
+        const gameHostLow = String(this.currentGame?.hostId || "").toLowerCase();
+        const isAllowedHost =
+          request.headers.get("X-Is-Authorized-Host") === "true" ||
+          (!!senderLow && (
+            this.netplayModIds.has(senderLow) ||
+            (!!roomHostLow && roomHostLow === senderLow) ||
+            (!!gameHostLow && gameHostLow === senderLow)
+          )) ||
+          (!!senderNameLow && (
+            this.netplayModIds.has(senderNameLow) ||
+            (!!roomHostLow && roomHostLow === senderNameLow) ||
+            (!!gameHostLow && gameHostLow === senderNameLow)
+          ));
+        if (!isAllowedHost) {
+          return new Response(JSON.stringify({ error: "Only host or moderator can publish game state" }), { status: 403 });
+        }
+        const gameId = String(request.headers.get("X-Game-Id") || this.currentGame?.gameId || "").trim();
+        const frameSeq = Math.max(0, Number(request.headers.get("X-Frame-Seq") || 0));
+        const crc32 = String(request.headers.get("X-Crc32") || "").trim();
+        const isGzipped = request.headers.get("X-Gzipped") !== "false";
+        const targetUserId = String(request.headers.get("X-Target-User-Id") || "").trim();
+        if (!gameId) {
+          return new Response(JSON.stringify({ error: "Missing X-Game-Id" }), { status: 400 });
+        }
+        const buf = await request.arrayBuffer();
+        if (!buf || buf.byteLength < 16 || buf.byteLength > 12 * 1024 * 1024) {
+          return new Response(JSON.stringify({ error: "Invalid state snapshot size" }), { status: 400 });
+        }
+        const nowMs = Date.now();
+        const stateId = `${nowMs}_${Math.random().toString(36).slice(2, 8)}`;
+        const bytes = new Uint8Array(buf);
+        this.latestNetplayState = {
+          stateId,
+          gameId,
+          frameSeq,
+          crc32,
+          isGzipped,
+          hostId: String(this.currentGame?.hostId || this.roomHostId || senderId),
+          bytes,
+          updatedAt: nowMs
+        };
+        const notifyPayload = JSON.stringify({
+          type: "netplay_state_ready",
+          stateId,
+          gameId,
+          frameSeq,
+          crc32,
+          sizeBytes: bytes.byteLength,
+          isGzipped,
+          hostId: this.latestNetplayState.hostId,
+          serverTime: nowMs,
+          senderId: "server"
+        });
+        if (targetUserId) {
+          let sent = 0;
+          const targetLow = targetUserId.toLowerCase();
+          for (const [ws, sess] of this.sessions) {
+            if (sess.userId.toLowerCase() === targetLow || sess.username.toLowerCase() === targetLow) {
+              try { ws.send(notifyPayload); sent++; } catch { this.sessions.delete(ws); }
+            }
+          }
+          if (sent === 0) this.broadcast(notifyPayload, null);
+        } else {
+          // Notify all non-host clients
+          for (const [ws, sess] of this.sessions) {
+            if (senderLow && sess.userId.toLowerCase() === senderLow) continue;
+            try { ws.send(notifyPayload); } catch { this.sessions.delete(ws); }
+          }
+        }
+        return new Response(JSON.stringify({ success: true, stateId, sizeBytes: bytes.byteLength, frameSeq }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      } catch (_) {
+        return new Response(JSON.stringify({ error: "Failed to store state" }), { status: 500 });
+      }
+    }
+    if (url.pathname === "/netplay/state" && request.method === "GET") {
+      const snap = this.latestNetplayState;
+      if (!snap || (Date.now() - snap.updatedAt) > 180_000) {
+        return new Response("State snapshot unavailable", { status: 404 });
+      }
+      const reqStateId = String(url.searchParams.get("stateId") || "").trim();
+      if (reqStateId && snap.stateId !== reqStateId) {
+        return new Response("Snapshot expired", { status: 409 });
+      }
+      return new Response(snap.bytes, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(snap.bytes.byteLength),
+          "Cache-Control": "no-store",
+          "X-State-Id": snap.stateId,
+          "X-Game-Id": encodeURIComponent(snap.gameId),
+          "X-Frame-Seq": String(snap.frameSeq),
+          "X-Crc32": snap.crc32,
+          "X-Gzipped": snap.isGzipped ? "true" : "false",
+          "X-Host-Id": encodeURIComponent(snap.hostId),
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Expose-Headers": "X-State-Id,X-Game-Id,X-Frame-Seq,X-Crc32,X-Gzipped,X-Host-Id"
+        }
+      });
     }
     if (url.pathname === "/push-event" && request.method === "POST") {
       try {
@@ -301,6 +422,22 @@ export class ChatRoomDO {
           }));
         } catch (_) {}
       }
+      if (this.latestNetplayState && (Date.now() - this.latestNetplayState.updatedAt) < 120000) {
+        try {
+          server.send(JSON.stringify({
+            type: "netplay_state_ready",
+            stateId: this.latestNetplayState.stateId,
+            gameId: this.latestNetplayState.gameId,
+            frameSeq: this.latestNetplayState.frameSeq,
+            crc32: this.latestNetplayState.crc32,
+            sizeBytes: this.latestNetplayState.bytes.byteLength,
+            isGzipped: this.latestNetplayState.isGzipped,
+            hostId: this.latestNetplayState.hostId,
+            serverTime: Date.now(),
+            senderId: "server"
+          }));
+        } catch (_) {}
+      }
 
       server.addEventListener("message", async (event) => {
         try {
@@ -339,25 +476,39 @@ export class ChatRoomDO {
                 return;
               }
 
-              // Ultra-low-latency Netplay controller input relay (zero storage writes, slot-authorized only)
+              // Ultra-low-latency Netplay controller input relay (zero storage writes, slot-authorized by id or username)
               if (data.type === "netplay_input") {
                 if (session?.isStealth) return;
                 const reqSlot = Number(data.playerSlot || 0);
                 const uidLower = userId.toLowerCase();
+                const unameLower = username.toLowerCase();
                 const isHostOrMod = !!session && (
                   session.isAdmin ||
                   this.netplayModIds.has(uidLower) ||
+                  this.netplayModIds.has(unameLower) ||
                   (this.roomHostId && this.roomHostId.toLowerCase() === uidLower) ||
                   (this.currentGame?.hostId && this.currentGame.hostId.toLowerCase() === uidLower)
                 );
-                const isAssignedP1 = this.playerSlots && reqSlot === 1 && this.playerSlots.p1UserId.toLowerCase() === uidLower;
-                const isAssignedP2 = this.playerSlots && reqSlot === 2 && this.playerSlots.p2UserId.toLowerCase() === uidLower;
+                const p1IdLow = String(this.playerSlots?.p1UserId || "").toLowerCase();
+                const p1NameLow = String(this.playerSlots?.p1UserName || "").toLowerCase();
+                const p2IdLow = String(this.playerSlots?.p2UserId || "").toLowerCase();
+                const p2NameLow = String(this.playerSlots?.p2UserName || "").toLowerCase();
+                const isAssignedP1 = !!this.playerSlots && reqSlot === 1 && (
+                  (p1IdLow && (p1IdLow === uidLower || p1IdLow === unameLower)) ||
+                  (p1NameLow && (p1NameLow === uidLower || p1NameLow === unameLower))
+                );
+                const isAssignedP2 = !!this.playerSlots && reqSlot === 2 && (
+                  (p2IdLow && (p2IdLow === uidLower || p2IdLow === unameLower)) ||
+                  (p2NameLow && (p2NameLow === uidLower || p2NameLow === unameLower))
+                );
                 if (!isHostOrMod && !isAssignedP1 && !isAssignedP2) {
                   return;
                 }
                 this.broadcast(JSON.stringify({
                   ...data,
-                  senderId: userId
+                  senderId: userId,
+                  senderName: username,
+                  serverTime: nowMs
                 }), server);
                 return;
               }
@@ -383,7 +534,8 @@ export class ChatRoomDO {
                 }
                 this.broadcast(JSON.stringify({
                   ...data,
-                  senderId: userId
+                  senderId: userId,
+                  serverTime: nowMs
                 }), server);
                 return;
               }
@@ -404,6 +556,22 @@ export class ChatRoomDO {
                     server.send(JSON.stringify({
                       type: "netplay_slots",
                       ...this.playerSlots,
+                      senderId: "server"
+                    }));
+                  } catch {}
+                }
+                if (this.latestNetplayState && (nowMs - this.latestNetplayState.updatedAt) < 120000) {
+                  try {
+                    server.send(JSON.stringify({
+                      type: "netplay_state_ready",
+                      stateId: this.latestNetplayState.stateId,
+                      gameId: this.latestNetplayState.gameId,
+                      frameSeq: this.latestNetplayState.frameSeq,
+                      crc32: this.latestNetplayState.crc32,
+                      sizeBytes: this.latestNetplayState.bytes.byteLength,
+                      isGzipped: this.latestNetplayState.isGzipped,
+                      hostId: this.latestNetplayState.hostId,
+                      serverTime: nowMs,
                       senderId: "server"
                     }));
                   } catch {}
@@ -616,9 +784,14 @@ export class ChatRoomDO {
                 this.netplaySeq++;
                 const isRunning = !!data.isRunning;
                 if (isRunning && data.gameId) {
+                  const newGameId = String(data.gameId || "").trim();
+                  if (this.currentGame && this.currentGame.gameId !== newGameId) {
+                    this.latestNetplayState = null;
+                    this.lastNetplayFrame = null;
+                  }
                   const authoritativeHostId = String(this.roomHostId || this.currentGame?.hostId || data.hostId || userId);
                   this.currentGame = {
-                    gameId: String(data.gameId || "").trim(),
+                    gameId: newGameId,
                     title: String(data.title || "لعبة"),
                     platform: String(data.platform || "ps1").trim().toLowerCase(),
                     romUrl: String(data.romUrl || ""),
@@ -636,6 +809,7 @@ export class ChatRoomDO {
                 } else {
                   this.currentGame = null;
                   this.lastNetplayFrame = null;
+                  this.latestNetplayState = null;
                 }
               } else if (data.type === "netplay_slots") {
                 this.playerSlots = {
@@ -5710,6 +5884,49 @@ export default {
           } catch (_) {}
         }
         return obj.fetch(new Request(wsUrl.toString(), request));
+      }
+
+      // Binary Netplay State Snapshot Relay (zero D1/KV reads, bypasses Cloudflare's 1 MiB WebSocket frame limit!)
+      if (url.pathname.startsWith("/api/netplay/state/") && (method === "POST" || method === "GET")) {
+        const roomId = decodeURIComponent(url.pathname.slice("/api/netplay/state/".length)).trim();
+        if (!roomId || roomId.includes("..")) {
+          return json({ error: "Invalid roomId" }, 400);
+        }
+        const doId = env.CHAT_ROOM.idFromName(roomId);
+        const stub = env.CHAT_ROOM.get(doId);
+        const fwdUrl = new URL(request.url);
+        fwdUrl.pathname = "/netplay/state";
+        if (method === "POST") {
+          const auth = await getAuthUser().catch(() => null);
+          if (!auth || !auth.id) {
+            return json({ error: "Unauthorized" }, 401);
+          }
+          const authId = String(auth.id).trim();
+          const authName = String(auth.username || "").trim();
+          let isAuthorizedHost = isManagerUserIdentity(auth);
+          if (!isAuthorizedHost) {
+            try {
+              const matchedRoom = (await readPs1Rooms()).find((r) => String(r?.room_id || "").toLowerCase() === roomId.toLowerCase());
+              const rHostLow = String(matchedRoom?.host_id || "").toLowerCase();
+              if (rHostLow && (
+                rHostLow === authId.toLowerCase() ||
+                (authName && rHostLow === authName.toLowerCase())
+              )) {
+                isAuthorizedHost = true;
+              }
+            } catch (_) {}
+          }
+          const headers = new Headers(request.headers);
+          headers.set("X-Sender-Id", authId);
+          headers.set("X-Sender-Name", authName);
+          headers.set("X-Is-Authorized-Host", isAuthorizedHost ? "true" : "false");
+          return stub.fetch(new Request(fwdUrl.toString(), {
+            method: "POST",
+            headers,
+            body: request.body
+          }));
+        }
+        return stub.fetch(new Request(fwdUrl.toString(), { method: "GET" }));
       }
 
       // Personal real-time notification mailbox WebSocket (zero D1/KV reads during emergency mode!)
