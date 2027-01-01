@@ -938,21 +938,28 @@ object YouTubeRoomPlaybackHolder {
         }
     }
 
+    @Volatile private var lastTransformViewHash: Int = 0
+    @Volatile private var lastTransformViewW: Int = 0
+    @Volatile private var lastTransformViewH: Int = 0
+    @Volatile private var lastTransformVideoW: Int = 0
+    @Volatile private var lastTransformVideoH: Int = 0
+    @Volatile private var lastTransformFillMode: Boolean = false
+
     fun setFullscreenFill(enabled: Boolean) {
         val changed = fullscreenFillMode != enabled
         fullscreenFillMode = enabled
+        if (!changed) return
         currentTextureView?.let { tv ->
             val applyNow = {
                 if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {
                     applyTextureAspectRatio(tv, lastVideoSizeWidth, lastVideoSizeHeight)
                 } else {
+                    lastTransformViewHash = 0
                     tv.setTransform(Matrix())
                 }
             }
             applyNow()
-            if (changed) {
-                tv.post { applyNow() }
-            }
+            tv.post { applyNow() }
         }
     }
 
@@ -964,6 +971,25 @@ object YouTubeRoomPlaybackHolder {
             tv.post { applyTextureAspectRatio(tv, videoWidth, videoHeight) }
             return
         }
+        val tvHash = System.identityHashCode(tv)
+        val vwInt = tv.width
+        val vhInt = tv.height
+        if (tvHash == lastTransformViewHash &&
+            vwInt == lastTransformViewW &&
+            vhInt == lastTransformViewH &&
+            videoWidth == lastTransformVideoW &&
+            videoHeight == lastTransformVideoH &&
+            fullscreenFillMode == lastTransformFillMode
+        ) {
+            return
+        }
+        lastTransformViewHash = tvHash
+        lastTransformViewW = vwInt
+        lastTransformViewH = vhInt
+        lastTransformVideoW = videoWidth
+        lastTransformVideoH = videoHeight
+        lastTransformFillMode = fullscreenFillMode
+
         val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
         val viewAspect = viewWidth / viewHeight
         val scaleX: Float
@@ -993,10 +1019,17 @@ object YouTubeRoomPlaybackHolder {
     }
 
     fun attachTextureView(textureView: TextureView) {
+        val sameView = currentTextureView === textureView
         currentTextureView = textureView
         if (textureView.isAvailable) {
             textureView.surfaceTexture?.let { st ->
-                bindSurfaceTexture(exoPlayer, st)
+                val alreadyBound = sameView &&
+                    currentSurfaceTexture === st &&
+                    surfaceBoundPlayer === exoPlayer &&
+                    currentVideoSurface?.isValid == true
+                if (!alreadyBound) {
+                    bindSurfaceTexture(exoPlayer, st)
+                }
             }
         }
         if (lastVideoSizeWidth > 0 && lastVideoSizeHeight > 0) {

@@ -426,10 +426,21 @@ object Ps1GamesManager {
         onFinished: (success: Boolean, updatedGame: Ps1GameItem?, error: String?) -> Unit
     ): Call? {
         val activeBase = CloudflareClient.getBaseUrl(context).trimEnd('/')
+        val defaultBase = CloudflareClient.getDefaultBaseUrl().trimEnd('/')
         val resolvedRomUrl = normalizeCatalogUrl(game.romUrl, activeBase)
         if (resolvedRomUrl.isBlank()) {
             onFinished(false, null, "رابط تحميل اللعبة غير متوفر")
             return null
+        }
+        val fallbackRomUrl = run {
+            val candidate = if (game.romUrl.startsWith("/")) {
+                normalizeCatalogUrl(game.romUrl, defaultBase)
+            } else if (resolvedRomUrl.startsWith(activeBase, ignoreCase = true) && !activeBase.equals(defaultBase, ignoreCase = true)) {
+                defaultBase + resolvedRomUrl.substring(activeBase.length)
+            } else {
+                ""
+            }
+            if (candidate.isNotBlank() && !candidate.equals(resolvedRomUrl, ignoreCase = true)) candidate else ""
         }
         val romsDir = getRomsDir(context)
         val safeName = sanitizeFileName(
@@ -438,26 +449,39 @@ object Ps1GamesManager {
         val finalFile = File(romsDir, "${sanitizeFileName(game.id, "")}_$safeName")
         val partFile = File(romsDir, "${finalFile.name}.part")
 
-        val reqBuilder = Request.Builder()
-            .url(resolvedRomUrl)
-            .cacheControl(CacheControl.FORCE_NETWORK)
-            .get()
+        var primaryCall: Call? = null
+        fun runDownloadAttempt(targetUrl: String, allowFallback: Boolean): Call {
+            val reqBuilder = Request.Builder()
+                .url(targetUrl)
+                .cacheControl(CacheControl.FORCE_NETWORK)
+                .addHeader("Cache-Control", "no-cache")
+                .get()
 
-        val call = httpClient.newCall(reqBuilder.build())
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                runCatching { partFile.delete() }
-                val msg = if (call.isCanceled()) "تم إلغاء التحميل" else "فشل تحميل اللعبة: ${e.message ?: "خطأ في الشبكة"}"
-                mainHandler.post { onFinished(false, null, msg) }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (!resp.isSuccessful) {
-                        runCatching { partFile.delete() }
-                        mainHandler.post { onFinished(false, null, "تعذر تحميل ملف اللعبة (${resp.code})") }
+            val call = httpClient.newCall(reqBuilder.build())
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    val wasCanceled = call.isCanceled() || (primaryCall?.isCanceled() == true)
+                    if (!wasCanceled && allowFallback && fallbackRomUrl.isNotBlank()) {
+                        runDownloadAttempt(fallbackRomUrl, false)
                         return
                     }
+                    runCatching { partFile.delete() }
+                    val msg = if (wasCanceled) "تم إلغاء التحميل" else "فشل تحميل اللعبة: ${e.message ?: "خطأ في الشبكة"}"
+                    mainHandler.post { onFinished(false, null, msg) }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val wasCanceled = call.isCanceled() || (primaryCall?.isCanceled() == true)
+                        if (!resp.isSuccessful) {
+                            if (!wasCanceled && allowFallback && fallbackRomUrl.isNotBlank() && (resp.code == 404 || resp.code >= 500)) {
+                                runDownloadAttempt(fallbackRomUrl, false)
+                                return
+                            }
+                            runCatching { partFile.delete() }
+                            mainHandler.post { onFinished(false, null, "تعذر تحميل ملف اللعبة (${resp.code})") }
+                            return
+                        }
                     val body = resp.body
                     if (body == null) {
                         mainHandler.post { onFinished(false, null, "استجابة التحميل فارغة") }
@@ -539,13 +563,16 @@ object Ps1GamesManager {
                         }
                     } catch (t: Throwable) {
                         runCatching { partFile.delete() }
-                        val msg = if (call.isCanceled()) "تم إلغاء التحميل" else "خطأ أثناء حفظ ملف اللعبة: ${t.message ?: t.javaClass.simpleName}"
+                        val msg = if (call.isCanceled() || (primaryCall?.isCanceled() == true)) "تم إلغاء التحميل" else "خطأ أثناء حفظ ملف اللعبة: ${t.message ?: t.javaClass.simpleName}"
                         mainHandler.post { onFinished(false, null, msg) }
                     }
                 }
             }
         })
         return call
+        }
+        primaryCall = runDownloadAttempt(resolvedRomUrl, true)
+        return primaryCall
     }
 
     fun deleteDownloadedGame(context: Context, game: Ps1GameItem): Boolean {

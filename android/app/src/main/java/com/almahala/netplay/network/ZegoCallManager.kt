@@ -244,12 +244,9 @@ object ZegoCallManager {
         val effectiveAec = aecEnabled.get() || isolate
         val effectiveAgc = agcEnabled.get() || isolate
         try {
-            // Switch Watch-Party voice to Speech-Optimized Echo Cancellation scenario (no music bleed!)
-            if (isolate) {
-                engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
-                engine.setAudioScenario(Constants.AUDIO_SCENARIO_CHATROOM)
-            } else if (isWatchPartyMode) {
-                engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD)
+            // Keep Watch-Party rooms in stereo media-friendly scenario so screen taps/focus shifts never collapse audio to mono
+            if (isWatchPartyMode) {
+                engine.setAudioProfile(Constants.AUDIO_PROFILE_MUSIC_STANDARD_STEREO)
                 engine.setAudioScenario(Constants.AUDIO_SCENARIO_GAME_STREAMING)
             } else {
                 engine.setAudioProfile(Constants.AUDIO_PROFILE_SPEECH_STANDARD)
@@ -270,7 +267,9 @@ object ZegoCallManager {
                 engine.setParameters("{\"che.audio.aec.nlp_aggressiveness\":3}")
                 engine.setParameters("{\"che.audio.aiaec.working_mode\":1}")
                 engine.setParameters("{\"che.audio.sf.enabled\":true}")
-                engine.setParameters("{\"che.audio.aec.split_srate_for_48k\":16000}")
+                if (!isWatchPartyMode) {
+                    engine.setParameters("{\"che.audio.aec.split_srate_for_48k\":16000}")
+                }
             }
         } catch (_: Throwable) {}
     }

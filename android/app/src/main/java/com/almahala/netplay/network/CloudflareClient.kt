@@ -5878,7 +5878,14 @@ override fun onResponse(call: Call, response: Response) {
                         return
                     }
                     try {
-                        val arr = JSONObject(raw).optJSONArray("sites") ?: JSONArray()
+                        val root = JSONObject(raw)
+                        val arr = root.optJSONArray("sites") ?: JSONArray()
+                        val isDegraded = root.optBoolean("degraded", false)
+                        val existingCached = getCachedMovieSites(appCtx)
+                        if (arr.length() == 0 && (isDegraded || existingCached.isNotEmpty())) {
+                            mainHandler.post { callback(true, existingCached) }
+                            return
+                        }
                         val arrStr = arr.toString()
                         appCtx.getSharedPreferences(MOVIE_SITES_CACHE_PREF, Context.MODE_PRIVATE)
                             .edit()
@@ -5889,6 +5896,114 @@ override fun onResponse(call: Call, response: Response) {
                     } catch (_: Exception) {
                         mainHandler.post { callback(false, getCachedMovieSites(appCtx)) }
                     }
+                }
+            }
+        })
+    }
+
+    @Volatile private var inboxWebSocket: WebSocket? = null
+    @Volatile private var inboxWsActive: Boolean = false
+    @Volatile private var inboxWsConnecting: Boolean = false
+    @Volatile private var inboxWsRetryCount: Int = 0
+    @Volatile private var inboxWsListener: ((eventType: String, payload: JSONObject) -> Unit)? = null
+    private val inboxWsReconnectRunnable = java.lang.Runnable {
+        val ctx = inboxWsAppCtx
+        val cb = inboxWsListener
+        if (inboxWsActive && ctx != null && cb != null) {
+            connectUserInboxWebSocketInternal(ctx, cb)
+        }
+    }
+    @Volatile private var inboxWsAppCtx: Context? = null
+
+    fun startUserInboxWebSocket(
+        context: Context,
+        onEvent: (eventType: String, payload: JSONObject) -> Unit
+    ) {
+        val appCtx = context.applicationContext ?: context
+        inboxWsAppCtx = appCtx
+        inboxWsListener = onEvent
+        inboxWsActive = true
+        if (inboxWebSocket != null || inboxWsConnecting) return
+        connectUserInboxWebSocketInternal(appCtx, onEvent)
+    }
+
+    fun stopUserInboxWebSocket() {
+        inboxWsActive = false
+        inboxWsConnecting = false
+        inboxWsRetryCount = 0
+        mainHandler.removeCallbacks(inboxWsReconnectRunnable)
+        try {
+            inboxWebSocket?.close(1000, "stopped")
+        } catch (_: Throwable) {}
+        inboxWebSocket = null
+    }
+
+    private fun scheduleUserInboxReconnect() {
+        if (!inboxWsActive) return
+        mainHandler.removeCallbacks(inboxWsReconnectRunnable)
+        val attempt = inboxWsRetryCount.coerceAtMost(5)
+        inboxWsRetryCount = attempt + 1
+        val delayMs = (2000L * (1L shl attempt)).coerceAtMost(30_000L)
+        mainHandler.postDelayed(inboxWsReconnectRunnable, delayMs)
+    }
+
+    private fun connectUserInboxWebSocketInternal(
+        appCtx: Context,
+        onEvent: (eventType: String, payload: JSONObject) -> Unit
+    ) {
+        val token = getAuthToken(appCtx)?.trim().orEmpty()
+        if (token.isEmpty()) {
+            inboxWsConnecting = false
+            return
+        }
+        val baseHttp = effectiveApiBaseUrl(appCtx).trimEnd('/')
+        val wsBase = when {
+            baseHttp.startsWith("https://", ignoreCase = true) -> "wss://" + baseHttp.removePrefix("https://").removePrefix("HTTPS://")
+            baseHttp.startsWith("http://", ignoreCase = true) -> "ws://" + baseHttp.removePrefix("http://").removePrefix("HTTP://")
+            else -> return
+        }
+        inboxWsConnecting = true
+        val req = Request.Builder()
+            .url("$wsBase/api/inbox/ws")
+            .addHeader("Authorization", "Bearer $token")
+            .build()
+        val wsClient = httpClient.newBuilder()
+            .pingInterval(25, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+        inboxWebSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                inboxWsConnecting = false
+                inboxWsRetryCount = 0
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val obj = JSONObject(text)
+                    val type = obj.optString("type", "").trim()
+                    if (type.startsWith("inbox_")) {
+                        val payload = obj.optJSONObject("payload") ?: obj
+                        inboxWsListener?.invoke(type, payload) ?: onEvent(type, payload)
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (inboxWebSocket === webSocket) inboxWebSocket = null
+                inboxWsConnecting = false
+                if (code != 1000 && inboxWsActive) {
+                    scheduleUserInboxReconnect()
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (inboxWebSocket === webSocket) inboxWebSocket = null
+                inboxWsConnecting = false
+                if (response?.code == 401 || response?.code == 403) {
+                    inboxWsRetryCount = 5
+                }
+                if (inboxWsActive) {
+                    scheduleUserInboxReconnect()
                 }
             }
         })

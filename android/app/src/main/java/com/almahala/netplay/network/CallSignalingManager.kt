@@ -308,6 +308,22 @@ object CallSignalingManager {
         MessageNotificationHelper.cancelLegacyMonitorNotification(appCtx)
         IncomingCallMonitorService.start(appCtx)
 
+        CloudflareClient.startUserInboxWebSocket(appCtx) { eventType, _ ->
+            scope.launch(Dispatchers.IO) {
+                when (eventType) {
+                    "inbox_incoming_call", "inbox_call_update" -> {
+                        pollIncomingCallOnce(appCtx)
+                    }
+                    "inbox_new_message" -> {
+                        MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
+                    }
+                    "inbox_room_invite" -> {
+                        MessageNotificationHelper.checkNewIncomingMessagesAndNotify(appCtx)
+                    }
+                }
+            }
+        }
+
         if (globalWatcherJob != null && globalWatcherJob?.isActive == true) {
             pollIncomingCallOnce(appCtx)
             return
@@ -325,7 +341,7 @@ object CallSignalingManager {
                     Log.w(TAG, "Watcher error: ${e.message}")
                 }
                 tick++
-                delay(700)
+                delay(if (globalIncomingCall != null) 1800L else 5000L)
             }
         }
     }

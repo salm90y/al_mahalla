@@ -481,7 +481,7 @@ object BackgroundSyncScheduler {
             !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
         if (!hasSession) return
         rescheduleJob(appCtx)
-        scheduleAlarm(appCtx, 15_000L)
+        scheduleAlarm(appCtx, 90_000L)
     }
 
     fun scheduleWhenClosed(context: Context) {
@@ -490,7 +490,7 @@ object BackgroundSyncScheduler {
             !CloudflareClient.getAuthToken(appCtx).isNullOrEmpty()
         if (!hasSession) return
         rescheduleJob(appCtx)
-        scheduleAlarm(appCtx, 15_000L)
+        scheduleAlarm(appCtx, 90_000L)
     }
 
     fun rescheduleJob(context: Context) {
@@ -499,8 +499,8 @@ object BackgroundSyncScheduler {
             val comp = ComponentName(context, BackgroundNotificationJobService::class.java)
             val builder = JobInfo.Builder(JOB_ID_BG_POLL, comp)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setMinimumLatency(15_000L)
-                .setOverrideDeadline(35_000L)
+                .setMinimumLatency(120_000L)
+                .setOverrideDeadline(240_000L)
             try {
                 builder.setPersisted(true)
             } catch (_: Throwable) {}

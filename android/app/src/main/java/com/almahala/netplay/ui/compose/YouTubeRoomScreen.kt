@@ -791,7 +791,7 @@ fun YouTubeRoomScreen(
                             !bufferingNow &&
                             playerActiveReady &&
                             !actualMatches &&
-                            (isExplicitJump || isExplicitPlayPause || (playCmdGraceElapsed && videoLoadGraceElapsed))
+                            (isExplicitJump || isExplicitPlayPause)
                         ) {
                             YouTubeRoomPlaybackHolder.forceReapplyPlaybackToUnderlyingPlayer(
                                 context = context,
@@ -2023,6 +2023,8 @@ window.__almahalaEmbedLoaded=true;
                     )
                     setLayerType(View.LAYER_TYPE_HARDWARE, null)
                     setBackgroundColor(AndroidColor.BLACK)
+                    isSoundEffectsEnabled = false
+                    container.isSoundEffectsEnabled = false
                     settings.apply {
                         userAgentString = genuineBrowserUa
                         javaScriptEnabled = true
@@ -6111,15 +6113,6 @@ window.__almahalaEmbedLoaded=true;
                                         textureViewRefHolder.set(tv)
                                         YouTubeRoomPlaybackHolder.setFullscreenFill(isFullscreenFillScreen)
                                         YouTubeRoomPlaybackHolder.attachTextureView(tv)
-                                        tv.post {
-                                            if (YouTubeRoomPlaybackHolder.lastVideoSizeWidth > 0 && YouTubeRoomPlaybackHolder.lastVideoSizeHeight > 0) {
-                                                YouTubeRoomPlaybackHolder.applyTextureAspectRatio(
-                                                    tv,
-                                                    YouTubeRoomPlaybackHolder.lastVideoSizeWidth,
-                                                    YouTubeRoomPlaybackHolder.lastVideoSizeHeight
-                                                )
-                                            }
-                                        }
                                     },
                                     onRelease = { tv ->
                                         textureViewRefHolder.compareAndSet(tv, null)
@@ -6130,6 +6123,8 @@ window.__almahalaEmbedLoaded=true;
                             }
                         }
                         isWebViewMounted -> {
+                            val resumedMap = remember { java.util.WeakHashMap<WebView, Boolean>() }
+                            val scaleKeyMap = remember { java.util.WeakHashMap<WebView, String>() }
                             AndroidView(
                                 factory = { ctx ->
                                     FrameLayout(ctx).apply {
@@ -6157,12 +6152,19 @@ window.__almahalaEmbedLoaded=true;
                                             container.getChildAt(0)?.let { applyWebViewFillScale(it, isFullscreenFillScreen) }
                                         } else {
                                             webViewRefHolder.set(child)
-                                            try {
-                                                child.onResume()
-                                                child.resumeTimers()
-                                            } catch (_: Throwable) {}
+                                            if (resumedMap[child] != true) {
+                                                resumedMap[child] = true
+                                                try {
+                                                    child.onResume()
+                                                    child.resumeTimers()
+                                                } catch (_: Throwable) {}
+                                            }
                                             syncYouTubeWebViewVideoIfNeeded(child)
-                                            applyWebViewFillScale(child, isFullscreenFillScreen)
+                                            val scaleKey = "${isFullscreenFillScreen}_${child.width}x${child.height}"
+                                            if (scaleKeyMap[child] != scaleKey) {
+                                                scaleKeyMap[child] = scaleKey
+                                                applyWebViewFillScale(child, isFullscreenFillScreen)
+                                            }
                                         }
                                     }
                                 },

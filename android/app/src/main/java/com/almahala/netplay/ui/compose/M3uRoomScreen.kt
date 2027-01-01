@@ -1286,7 +1286,7 @@ fun M3uRoomScreen(
     var showMovieSitesMenuFullscreen by remember { mutableStateOf(false) }
     LaunchedEffect(roomId) {
         CloudflareClient.fetchMovieSites(context) { ok, list ->
-            if (ok || movieSites.isEmpty()) {
+            if (list.isNotEmpty() || (ok && movieSites.isEmpty())) {
                 movieSites.clear()
                 movieSites.addAll(list)
             }

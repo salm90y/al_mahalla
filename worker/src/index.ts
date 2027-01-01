@@ -198,6 +198,17 @@ export class ChatRoomDO {
       this.sessions.clear();
       return new Response(JSON.stringify({ success: true }), { status: 200 });
     }
+    if (url.pathname === "/push-event" && request.method === "POST") {
+      try {
+        const bodyText = await request.text();
+        if (bodyText && this.sessions.size > 0) {
+          this.broadcast(bodyText, null);
+        }
+        return new Response(JSON.stringify({ success: true, delivered: this.sessions.size }), { status: 200 });
+      } catch (_) {
+        return new Response(JSON.stringify({ success: false }), { status: 500 });
+      }
+    }
     if (url.pathname === "/websocket") {
       const upgradeHeader = request.headers.get("Upgrade");
       if (!upgradeHeader || upgradeHeader !== "websocket") {
@@ -790,6 +801,91 @@ const MOV_ROOMS_R2_KEY = "_state/movies_rooms.json";
 const TV_ROOMS_R2_KEY = "_state/tv_rooms.json";
 const PS1_ROOMS_R2_KEY = "_state/ps1_rooms.json";
 const ROOM_INVITES_R2_KEY = "_state/room_invites.json";
+const APP_UPDATES_R2_KEY = "_state/app_updates.json";
+const APP_CONFIG_R2_KEY = "_state/app_config.json";
+const MOVIE_SITES_R2_KEY = "_state/movie_sites.json";
+
+async function readR2AppConfigMap(env: Env | undefined, maxAgeMs = 15_000): Promise<Record<string, string>> {
+  const data = await readR2JsonState<Record<string, string>>(env, APP_CONFIG_R2_KEY, maxAgeMs);
+  return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+}
+
+async function writeR2AppConfigEntry(env: Env | undefined, key: string, value: string): Promise<boolean> {
+  if (!env?.MEDIA_BUCKET || !key) return false;
+  try {
+    const cur = await readR2AppConfigMap(env, 0);
+    const next: Record<string, string> = { ...cur };
+    if (value === "") {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+    return await writeR2JsonState(env, APP_CONFIG_R2_KEY, next);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function pushEventToUserInbox(env: Env | undefined, aliases: string[], payload: Record<string, any>): Promise<void> {
+  if (!env?.CHAT_ROOM || !aliases || aliases.length === 0) return;
+  const cleanAliases = Array.from(new Set(
+    aliases.map((a) => String(a || "").trim().toLowerCase()).filter(Boolean)
+  )).slice(0, 4);
+  if (cleanAliases.length === 0) return;
+  const body = JSON.stringify({ ...payload, serverTime: Date.now() });
+  await Promise.all(
+    cleanAliases.map(async (alias) => {
+      try {
+        const doId = env.CHAT_ROOM.idFromName(`user_inbox:${alias}`);
+        const stub = env.CHAT_ROOM.get(doId);
+        await stub.fetch("https://room-internal/push-event", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body
+        });
+      } catch (_) {}
+    })
+  );
+}
+
+async function discoverAppUpdatesFromR2(env: Env | undefined): Promise<any[]> {
+  if (!env?.MEDIA_BUCKET) return [];
+  try {
+    const listed = await env.MEDIA_BUCKET.list({ prefix: "app_updates/", limit: 100 });
+    const items: any[] = [];
+    for (const obj of listed?.objects || []) {
+      const key = String(obj?.key || "").trim();
+      if (!key || !key.startsWith("app_updates/") || !key.toLowerCase().endsWith(".apk")) continue;
+      const base = key.split("/").pop() || key;
+      const m = /^v(\d+)_(\d+)_(.+)$/i.exec(base);
+      const versionCode = m ? Math.max(1, Number(m[1]) || 1) : 1;
+      const createdAt = m && Number(m[2]) > 0
+        ? Number(m[2])
+        : (obj?.uploaded ? new Date(obj.uploaded).getTime() : Date.now());
+      const fileName = m ? m[3] : base;
+      const customMeta = (obj as any)?.customMetadata || {};
+      const verName = String(customMeta.versionName || "").trim() || `1.0.${versionCode}`;
+      items.push({
+        id: `upd_${versionCode}_${createdAt}`,
+        version_code: versionCode,
+        version_name: verName,
+        release_notes: "تمت استعادة التحديث تلقائياً من تخزين R2",
+        apk_key: key,
+        apk_url: "",
+        file_size: Math.max(0, Number(obj?.size || 0)),
+        file_name: fileName,
+        published_by: String(customMeta.uploader || "r2_recovered"),
+        created_at: createdAt
+      });
+    }
+    return items.sort((a, b) => {
+      const vcDiff = Number(b.version_code || 0) - Number(a.version_code || 0);
+      return vcDiff !== 0 ? vcDiff : (Number(b.created_at || 0) - Number(a.created_at || 0));
+    });
+  } catch (_) {
+    return [];
+  }
+}
 
 function getMediaRoomsR2Key(roomType: string): string {
   const t = String(roomType || "").trim().toLowerCase();
@@ -1469,7 +1565,7 @@ async function writeR2SocialUser(
 }
 
 async function ensureAppConfigTableGlobal(db: any): Promise<boolean> {
-  if (!db) return false;
+  if (!db || Date.now() < isolateD1CooldownUntil) return false;
   if (isolateAppConfigTableReady) return true;
   try {
     await db.prepare(
@@ -1477,50 +1573,71 @@ async function ensureAppConfigTableGlobal(db: any): Promise<boolean> {
     ).run();
     isolateAppConfigTableReady = true;
     return true;
-  } catch (_) {
+  } catch (e: any) {
+    markD1QuotaError(e);
     return false;
   }
 }
 
 async function readAppConfigGlobal(env: Env, key: string): Promise<string> {
   if (isolateAppConfigCache.has(key)) {
-    return isolateAppConfigCache.get(key) || "";
+    const cached = isolateAppConfigCache.get(key) || "";
+    if (cached) return cached;
   }
-  if (env.DB) {
+  if (env.DB && Date.now() >= isolateD1CooldownUntil) {
     try {
       await ensureAppConfigTableGlobal(env.DB);
       const row: any = await env.DB.prepare(
         "SELECT config_value FROM app_config_store WHERE config_key = ? LIMIT 1"
-      ).bind(key).first().catch(() => null);
-      if (row && typeof row.config_value === "string") {
+      ).bind(key).first();
+      if (row && typeof row.config_value === "string" && row.config_value.length > 0) {
         isolateAppConfigCache.set(key, row.config_value);
         return row.config_value;
       }
-    } catch (_) {}
+    } catch (e: any) {
+      markD1QuotaError(e);
+    }
   }
-  if (env.SESSIONS) {
-    try {
-      const legacy = await env.SESSIONS.get(key).catch(() => null);
-      if (typeof legacy === "string" && legacy.length > 0) {
-        isolateAppConfigCache.set(key, legacy);
-        if (env.DB) {
-          try {
-            await ensureAppConfigTableGlobal(env.DB);
-            await env.DB.prepare(
-              "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
-            ).bind(key, legacy, Date.now()).run();
-          } catch (_) {}
-        }
-        return legacy;
+  // R2 State Shield (strongly consistent, survives D1 & KV emergency mode!)
+  if (env.MEDIA_BUCKET) {
+    const r2Map = await readR2AppConfigMap(env, 10_000);
+    const val = r2Map[key];
+    if (typeof val === "string" && val.length > 0) {
+      isolateAppConfigCache.set(key, val);
+      return val;
+    }
+  }
+  if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+    const kvRes = await safeKvGet(env, key);
+    if (typeof kvRes.value === "string" && kvRes.value.length > 0) {
+      isolateAppConfigCache.set(key, kvRes.value);
+      if (env.MEDIA_BUCKET) {
+        writeR2AppConfigEntry(env, key, kvRes.value).catch(() => {});
       }
-    } catch (_) {}
+      if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+        try {
+          await ensureAppConfigTableGlobal(env.DB);
+          await env.DB.prepare(
+            "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+          ).bind(key, kvRes.value, Date.now()).run();
+        } catch (e: any) {
+          markD1QuotaError(e);
+        }
+      }
+      return kvRes.value;
+    }
   }
   return "";
 }
 
 async function writeAppConfigGlobal(env: Env, key: string, value: string): Promise<boolean> {
   isolateAppConfigCache.set(key, value);
-  if (env.DB) {
+  let r2Ok = false;
+  if (env.MEDIA_BUCKET) {
+    r2Ok = await writeR2AppConfigEntry(env, key, value);
+  }
+  let d1Ok = false;
+  if (env.DB && Date.now() >= isolateD1CooldownUntil) {
     try {
       await ensureAppConfigTableGlobal(env.DB);
       if (value === "") {
@@ -1530,11 +1647,16 @@ async function writeAppConfigGlobal(env: Env, key: string, value: string): Promi
           "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
         ).bind(key, value, Date.now()).run();
       }
-      return true;
-    } catch (_) {}
+      d1Ok = true;
+    } catch (e: any) {
+      markD1QuotaError(e);
+    }
   }
   if (value === "") {
     if (env.SESSIONS) await env.SESSIONS.delete(key).catch(() => {});
+    return r2Ok || d1Ok || true;
+  }
+  if (d1Ok || r2Ok) {
     return true;
   }
   return await safeKvPut(env, key, value);
@@ -5557,7 +5679,7 @@ export default {
         const obj = env.CHAT_ROOM.get(id);
         const wsUrl = new URL(request.url);
         wsUrl.pathname = "/websocket";
-        // Resolve authoritative room host from DB/KV for game rooms so host netplay_* packets are never silently dropped
+        // Resolve authoritative room host from DB/KV/R2 for game rooms so host netplay_* packets are never silently dropped
         if (roomId.startsWith("gm_") || roomId.startsWith("ps1_")) {
           try {
             const matchedRoom = (await readPs1Rooms()).find((r) => String(r?.room_id || "").toLowerCase() === roomId.toLowerCase());
@@ -5567,6 +5689,46 @@ export default {
           } catch (_) {}
         }
         return obj.fetch(new Request(wsUrl.toString(), request));
+      }
+
+      // Personal real-time notification mailbox WebSocket (zero D1/KV reads during emergency mode!)
+      if (url.pathname === "/api/inbox/ws" || url.pathname === "/inbox/ws") {
+        // Strictly authenticate the mailbox owner via Bearer JWT or active session (stateless JWT = zero D1/KV reads)
+        let verifiedUser: { id: string; username?: string } | null = null;
+        const authHdr = request.headers.get("Authorization") || request.headers.get("authorization") || "";
+        const tokenParam = authHdr.startsWith("Bearer ")
+          ? authHdr.slice(7).trim()
+          : String(url.searchParams.get("token") || "").trim();
+        if (tokenParam) {
+          const jwtUser = await verifyJwt(tokenParam, jwtSecret).catch(() => null);
+          if (jwtUser && jwtUser.id) {
+            verifiedUser = { id: String(jwtUser.id), username: String(jwtUser.username || "") };
+          } else if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+            try {
+              const sRaw = (await safeKvGet(env, `session:${tokenParam}`)).value;
+              if (sRaw) {
+                const sObj = JSON.parse(sRaw);
+                if (sObj && sObj.id) {
+                  verifiedUser = { id: String(sObj.id), username: String(sObj.username || "") };
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        if (!verifiedUser || !verifiedUser.id) {
+          return json({ error: "Unauthorized" }, 401);
+        }
+        const rawUserId = String(verifiedUser.id).trim().toLowerCase();
+        if (!rawUserId || rawUserId === "user_me" || rawUserId === "anonymous") {
+          return json({ error: "Unauthorized" }, 401);
+        }
+        const doId = env.CHAT_ROOM.idFromName(`user_inbox:${rawUserId}`);
+        const stub = env.CHAT_ROOM.get(doId);
+        const wsUrl = new URL(request.url);
+        wsUrl.pathname = "/websocket";
+        wsUrl.searchParams.set("userId", rawUserId);
+        wsUrl.searchParams.set("username", String(verifiedUser.username || rawUserId));
+        return stub.fetch(new Request(wsUrl.toString(), request));
       }
 
       // POST /auth/register or /api/auth/register
@@ -7724,7 +7886,7 @@ export default {
       // APP UPDATES PIPELINE (Admin App APK Upload/Publish -> R2 -> Main App OTA)
       // =========================================================================
       const ensureAppUpdatesTable = async () => {
-        if (!env.DB) return;
+        if (!env.DB || Date.now() < isolateD1CooldownUntil) return;
         try {
           await env.DB.prepare(
             `CREATE TABLE IF NOT EXISTS app_updates (
@@ -7743,7 +7905,9 @@ export default {
           await env.DB.prepare(
             `CREATE INDEX IF NOT EXISTS idx_app_updates_created ON app_updates(created_at DESC)`
           ).run();
-        } catch (_) {}
+        } catch (e: any) {
+          markD1QuotaError(e);
+        }
       };
 
       const buildApkDownloadUrl = (origin: string, apkKey: string) =>
@@ -7770,7 +7934,6 @@ export default {
           file_name: fileName,
           published_by: publishedBy,
           created_at: createdAt,
-          // CamelCase aliases for full backward compatibility across all installed app versions
           versionCode,
           versionName,
           releaseNotes,
@@ -7782,6 +7945,12 @@ export default {
           createdAt
         };
       };
+
+      const sortAppUpdates = (list: any[]) =>
+        [...list].sort((a: any, b: any) => {
+          const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
+          return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
+        });
 
       const saveAppUpdateMetadata = async (record: {
         id: string;
@@ -7795,7 +7964,7 @@ export default {
         published_by: string;
         created_at: number;
       }) => {
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const insertToDb = async () => {
             await env.DB!.prepare(
               `INSERT OR REPLACE INTO app_updates (id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at)
@@ -7815,76 +7984,107 @@ export default {
           };
           try {
             await insertToDb();
-          } catch (_) {
-            await ensureAppUpdatesTable();
-            await insertToDb().catch(() => {});
+          } catch (e: any) {
+            if (!markD1QuotaError(e)) {
+              await ensureAppUpdatesTable();
+              await insertToDb().catch((e2: any) => markD1QuotaError(e2));
+            }
           }
         }
-        if (env.SESSIONS) {
+        // Always persist to R2 State Shield (_state/app_updates.json) so Admin & Main apps see updates even in full D1+KV emergency mode!
+        let nextHist: any[] = [record];
+        if (env.MEDIA_BUCKET) {
           try {
-            const histRaw = await env.SESSIONS.get("app_updates_history_v1");
-            const hist = histRaw ? JSON.parse(histRaw) : [];
-            const nextHist = [record, ...(Array.isArray(hist) ? hist.filter((x: any) => x?.id !== record.id) : [])]
-              .sort((a: any, b: any) => {
-                const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
-                return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
-              })
-              .slice(0, 15);
-            await safeKvPut(env, "app_updates_history_v1", JSON.stringify(nextHist));
-            await safeKvPut(env, "latest_app_update_v1", JSON.stringify(nextHist[0] || record));
+            const curR2 = (await readR2JsonState<any[]>(env, APP_UPDATES_R2_KEY, 0)) || [];
+            nextHist = sortAppUpdates([
+              record,
+              ...(Array.isArray(curR2) ? curR2.filter((x: any) => String(x?.id) !== record.id) : [])
+            ]).slice(0, 20);
+            await writeR2JsonState(env, APP_UPDATES_R2_KEY, nextHist);
+          } catch (_) {}
+        }
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
+          try {
+            const kvHistRes = await safeKvGet(env, "app_updates_history_v1");
+            const hist = kvHistRes.value ? JSON.parse(kvHistRes.value) : [];
+            const mergedKv = sortAppUpdates([
+              ...nextHist,
+              ...(Array.isArray(hist) ? hist.filter((x: any) => !nextHist.some((n) => n.id === x?.id)) : [])
+            ]).slice(0, 15);
+            await safeKvPut(env, "app_updates_history_v1", JSON.stringify(mergedKv));
+            await safeKvPut(env, "latest_app_update_v1", JSON.stringify(mergedKv[0] || record));
           } catch (_) {}
         }
       };
 
-      const getLatestAppUpdate = async (): Promise<any | null> => {
+      const readAllAppUpdatesMerged = async (): Promise<any[]> => {
         const candidates = new Map<string, any>();
-        if (env.DB) {
+        const knownApkKeys = new Set<string>();
+        const track = (item: any) => {
+          if (!item || !item.apk_key || !item.id) return;
+          const id = String(item.id);
+          if (!candidates.has(id)) candidates.set(id, item);
+          knownApkKeys.add(String(item.apk_key));
+        };
+
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           const queryLatest = async () => {
             const rows = await env.DB!.prepare(
               `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
-               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 10`
+               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 20`
             ).all<any>();
-            for (const row of (rows?.results || []) as any[]) {
-              if (row && row.apk_key && row.id) {
-                candidates.set(String(row.id), row);
-              }
-            }
+            for (const row of (rows?.results || []) as any[]) track(row);
           };
           try {
             await queryLatest();
-          } catch (_) {
-            await ensureAppUpdatesTable();
-            await queryLatest().catch(() => {});
+          } catch (e: any) {
+            if (!markD1QuotaError(e)) {
+              await ensureAppUpdatesTable();
+              await queryLatest().catch((e2: any) => markD1QuotaError(e2));
+            }
           }
         }
-        if (env.SESSIONS) {
+        // R2 State Shield (primary during D1/KV outages)
+        if (env.MEDIA_BUCKET) {
+          const r2List = await readR2JsonState<any[]>(env, APP_UPDATES_R2_KEY, 5_000);
+          if (Array.isArray(r2List)) {
+            for (const item of r2List) track(item);
+          }
+        }
+        // Safe KV fallback
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const rawLatest = await env.SESSIONS.get("latest_app_update_v1");
-            if (rawLatest) {
-              const p = JSON.parse(rawLatest);
-              if (p && p.apk_key && p.id && !candidates.has(String(p.id))) {
-                candidates.set(String(p.id), p);
-              }
-            }
-            const rawHist = await env.SESSIONS.get("app_updates_history_v1");
-            if (rawHist) {
-              const arr = JSON.parse(rawHist);
+            const latestRes = await safeKvGet(env, "latest_app_update_v1");
+            if (latestRes.value) track(JSON.parse(latestRes.value));
+            const histRes = await safeKvGet(env, "app_updates_history_v1");
+            if (histRes.value) {
+              const arr = JSON.parse(histRes.value);
               if (Array.isArray(arr)) {
-                for (const item of arr) {
-                  if (item && item.apk_key && item.id && !candidates.has(String(item.id))) {
-                    candidates.set(String(item.id), item);
-                  }
-                }
+                for (const item of arr) track(item);
               }
             }
           } catch (_) {}
         }
+        // Auto-recover any uploaded APK objects directly from R2 app_updates/ prefix
+        if (env.MEDIA_BUCKET) {
+          const discovered = await discoverAppUpdatesFromR2(env);
+          let recovered = false;
+          for (const item of discovered) {
+            if (!knownApkKeys.has(String(item.apk_key)) && !candidates.has(String(item.id))) {
+              track(item);
+              recovered = true;
+            }
+          }
+          if (recovered && candidates.size > 0) {
+            const merged = sortAppUpdates(Array.from(candidates.values())).slice(0, 20);
+            ctx.waitUntil(writeR2JsonState(env, APP_UPDATES_R2_KEY, merged));
+          }
+        }
+        return sortAppUpdates(Array.from(candidates.values()));
+      };
 
-        const sorted = Array.from(candidates.values()).sort((a: any, b: any) => {
-          const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
-          return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
-        });
-
+      const getLatestAppUpdate = async (): Promise<any | null> => {
+        const sorted = await readAllAppUpdatesMerged();
         for (const item of sorted) {
           const key = String(item?.apk_key || "").trim();
           if (!key) continue;
@@ -8067,49 +8267,13 @@ export default {
         return json({ success: true, update: formatAppUpdatePayload(record, url.origin) });
       }
 
-      // Admin: GET /api/admin/app-update/list - View update history
+      // Admin: GET /api/admin/app-update/list - View update history (D1 + R2 State Shield + KV + R2 auto-discovery)
       if (url.pathname === "/api/admin/app-update/list" && method === "GET") {
         const auth = await getAuthUser();
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح" }, 403);
 
-        const byId = new Map<string, any>();
-        if (env.DB) {
-          const listQuery = async () => {
-            const rows = await env.DB!.prepare(
-              `SELECT id, version_code, version_name, release_notes, apk_key, apk_url, file_size, file_name, published_by, created_at
-               FROM app_updates ORDER BY version_code DESC, created_at DESC LIMIT 20`
-            ).all<any>();
-            for (const row of (rows?.results || []) as any[]) {
-              if (row?.id) byId.set(String(row.id), row);
-            }
-          };
-          try {
-            await listQuery();
-          } catch (_) {
-            await ensureAppUpdatesTable();
-            await listQuery().catch(() => {});
-          }
-        }
-        if (env.SESSIONS) {
-          try {
-            const raw = await env.SESSIONS.get("app_updates_history_v1");
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              if (Array.isArray(parsed)) {
-                for (const item of parsed) {
-                  if (item?.id && !byId.has(String(item.id))) {
-                    byId.set(String(item.id), item);
-                  }
-                }
-              }
-            }
-          } catch (_) {}
-        }
-        const updates = Array.from(byId.values()).sort((a: any, b: any) => {
-          const vcDiff = Number(b?.version_code || 0) - Number(a?.version_code || 0);
-          return vcDiff !== 0 ? vcDiff : (Number(b?.created_at || 0) - Number(a?.created_at || 0));
-        });
+        const updates = await readAllAppUpdatesMerged();
         const normalized = updates.map((u: any) => formatAppUpdatePayload(u, url.origin));
         return json({ success: true, updates: normalized, latest: normalized[0] || null });
       }
@@ -8123,17 +8287,32 @@ export default {
         if (!targetId) return json({ error: "معرف التحديث مطلوب" }, 400);
 
         let apkKey = "";
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             const row = await env.DB.prepare("SELECT apk_key FROM app_updates WHERE id = ? LIMIT 1").bind(targetId).first<any>();
             apkKey = String(row?.apk_key || "");
             await env.DB.prepare("DELETE FROM app_updates WHERE id = ?").bind(targetId).run();
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
+        }
+        if (env.MEDIA_BUCKET) {
+          try {
+            const curR2 = (await readR2JsonState<any[]>(env, APP_UPDATES_R2_KEY, 0)) || [];
+            const filteredR2 = Array.isArray(curR2) ? curR2.filter((x: any) => {
+              if (String(x?.id) === targetId) {
+                if (!apkKey && x?.apk_key) apkKey = String(x.apk_key);
+                return false;
+              }
+              return true;
+            }) : [];
+            await writeR2JsonState(env, APP_UPDATES_R2_KEY, filteredR2);
           } catch (_) {}
         }
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvPutQuotaExceededUntil) {
           try {
-            const histRaw = await env.SESSIONS.get("app_updates_history_v1");
-            const hist = histRaw ? JSON.parse(histRaw) : [];
+            const histRes = await safeKvGet(env, "app_updates_history_v1");
+            const hist = histRes.value ? JSON.parse(histRes.value) : [];
             const filtered = Array.isArray(hist) ? hist.filter((x: any) => {
               if (x?.id === targetId) {
                 if (!apkKey && x?.apk_key) apkKey = String(x.apk_key);
@@ -8145,7 +8324,7 @@ export default {
             if (filtered.length > 0) {
               await safeKvPut(env, "latest_app_update_v1", JSON.stringify(filtered[0]));
             } else {
-              await env.SESSIONS.delete("latest_app_update_v1");
+              await env.SESSIONS.delete("latest_app_update_v1").catch(() => {});
             }
           } catch (_) {}
         }
@@ -8370,11 +8549,11 @@ export default {
             for (const row of r2Cat) trackRecord(row);
           }
         }
-        // 3. KV fallback
-        if (env.SESSIONS && byId.size === 0) {
+        // 3. KV fallback (safe, respects quota cooldown)
+        if (env.SESSIONS && byId.size === 0 && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
-            const kvRaw = await env.SESSIONS.get("ps1_games_catalog_v1");
-            const kvList = kvRaw ? JSON.parse(kvRaw) : [];
+            const kvRes = await safeKvGet(env, "ps1_games_catalog_v1");
+            const kvList = kvRes.value ? JSON.parse(kvRes.value) : [];
             if (Array.isArray(kvList)) {
               for (const row of kvList) trackRecord(row);
             }
@@ -8590,18 +8769,51 @@ export default {
         if (!env.MEDIA_BUCKET) return new Response("Storage unavailable", { status: 500 });
         let key = String(url.searchParams.get("key") || "").trim();
         try {
+          // Guard against single or double URL-encoding and '+' spaces
           key = decodeURIComponent(key).trim();
+          if (key.includes("%2F") || key.includes("%2f")) {
+            key = decodeURIComponent(key).trim();
+          }
         } catch (_) {}
         if (!key.startsWith("ps1_games/") || key.includes("..")) {
           return new Response("Invalid game asset key", { status: 400 });
         }
+        // Resolve exact R2 key with safe fallback inside ps1_games/roms/ (handles space/'+' encoding mismatches)
+        const resolveGameR2Key = async (rawKey: string): Promise<{ resolvedKey: string; headObj: R2Object | null }> => {
+          const directHead = await env.MEDIA_BUCKET.head(rawKey).catch(() => null);
+          if (directHead) return { resolvedKey: rawKey, headObj: directHead };
+          if (rawKey.includes("+")) {
+            const spaceKey = rawKey.replace(/\+/g, " ");
+            const spHead = await env.MEDIA_BUCKET.head(spaceKey).catch(() => null);
+            if (spHead) return { resolvedKey: spaceKey, headObj: spHead };
+          }
+          if (rawKey.startsWith("ps1_games/roms/")) {
+            const fileName = rawKey.slice("ps1_games/roms/".length);
+            const idPrefix = fileName.includes("_") ? fileName.split("_")[0] : "";
+            const listed = await env.MEDIA_BUCKET.list({ prefix: "ps1_games/roms/", limit: 250 }).catch(() => null);
+            const objs = Array.isArray(listed?.objects) ? listed.objects : [];
+            const match = objs.find((o: any) => {
+              const ok = String(o?.key || "");
+              const lowOk = ok.toLowerCase();
+              const lowRaw = rawKey.toLowerCase();
+              return lowOk === lowRaw ||
+                (idPrefix.length >= 6 && ok.startsWith(`ps1_games/roms/${idPrefix}_`)) ||
+                (fileName.length >= 4 && lowOk.endsWith(fileName.toLowerCase()));
+            });
+            if (match?.key) {
+              const mHead = await env.MEDIA_BUCKET.head(match.key).catch(() => null);
+              if (mHead) return { resolvedKey: match.key, headObj: mHead };
+            }
+          }
+          return { resolvedKey: rawKey, headObj: null };
+        };
         const isCover = key.startsWith("ps1_games/covers/");
         const contentType = guessPs1ContentType(key);
         const fileName = (key.split("/").pop() || "ps1_file").replace(/["\r\n]/g, "_");
         const rangeHeader = request.headers.get("Range");
 
         if (method === "HEAD") {
-          const headObj = await env.MEDIA_BUCKET.head(key);
+          const { headObj } = await resolveGameR2Key(key);
           if (!headObj) return new Response("File not found", { status: 404 });
           const headers = new Headers();
           headObj.writeHttpMetadata(headers);
@@ -8618,7 +8830,7 @@ export default {
         if (rangeHeader) {
           const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
           if (m) {
-            const headObj = await env.MEDIA_BUCKET.head(key);
+            const { resolvedKey, headObj } = await resolveGameR2Key(key);
             if (!headObj) return new Response("File not found", { status: 404 });
             const totalSize = headObj.size;
             const start = Number(m[1]);
@@ -8630,7 +8842,7 @@ export default {
               });
             }
             const length = end - start + 1;
-            const rangedObj = await env.MEDIA_BUCKET.get(key, { range: { offset: start, length } });
+            const rangedObj = await env.MEDIA_BUCKET.get(resolvedKey, { range: { offset: start, length } });
             if (!rangedObj) return new Response("File not found", { status: 404 });
             const headers = new Headers();
             rangedObj.writeHttpMetadata(headers);
@@ -8646,7 +8858,8 @@ export default {
           }
         }
 
-        const obj = await env.MEDIA_BUCKET.get(key);
+        const { resolvedKey } = await resolveGameR2Key(key);
+        const obj = await env.MEDIA_BUCKET.get(resolvedKey);
         if (!obj) return new Response("File not found", { status: 404 });
         const headers = new Headers();
         obj.writeHttpMetadata(headers);
@@ -11967,6 +12180,18 @@ export default {
           ]);
         }
 
+        // Instant real-time Durable Object inbox push (works with ZERO D1/KV reads in emergency mode!)
+        ctx.waitUntil(
+          pushEventToUserInbox(env, receiverAliasesForConv, {
+            type: "inbox_new_message",
+            senderId,
+            senderName: senderDisplayForInbox,
+            messageId,
+            text: previewTextForInbox.slice(0, 180),
+            createdAt: now
+          })
+        );
+
         // 4. Always mirror message + conversation summary to KV when KV is healthy
         let kvSaved = false;
         if (env.SESSIONS) {
@@ -12513,10 +12738,10 @@ export default {
                 await ensureAllTables(env.DB, env, true);
                 d1Messages = await queryD1Messages();
               } catch (e2) {
-                if (isD1QuotaOrLockError(e2)) isolateD1CooldownUntil = Date.now() + 600_000;
+                markD1QuotaError(e2);
               }
-            } else if (isD1QuotaOrLockError(e)) {
-              isolateD1CooldownUntil = Date.now() + 600_000;
+            } else {
+              markD1QuotaError(e);
             }
           }
         }
@@ -12921,6 +13146,22 @@ export default {
           } catch (_) {}
         }
 
+        // Instant real-time Durable Object inbox push for incoming call / cancel (ZERO D1/KV reads!)
+        ctx.waitUntil(
+          pushEventToUserInbox(
+            env,
+            signalType === "call_init"
+              ? receiverAliases.filter((a) => !callerAliasSet.has(a))
+              : Array.from(new Set([...receiverAliases, ...callerAliases])),
+            {
+              type: signalType === "call_init" ? "inbox_incoming_call" : "inbox_call_update",
+              roomId,
+              status: mappedStatus,
+              call: callRecord
+            }
+          )
+        );
+
         if (env.SESSIONS) {
           try {
             if (roomId && Date.now() >= isolateKvPutQuotaExceededUntil) {
@@ -13019,8 +13260,31 @@ export default {
           return c.length > 0 && myIdSet.has(c);
         };
 
-        // 1. Check KV FIRST (only when KV get() quota is healthy)
-        if (myIdentifiers.length > 0 && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+        // 1. Check R2 State Shield FIRST (strongly consistent, <5ms, ZERO KV & ZERO D1 quota burn!)
+        if (myIdentifiers.length > 0 && env.MEDIA_BUCKET) {
+          for (const ident of myIdentifiers.slice(0, 4)) {
+            try {
+              const r2Call = await readR2IncomingCall(env, ident);
+              if (!r2Call || !r2Call.room_id) continue;
+              const ageMs = now - Number(r2Call.created_at || 0);
+              if (isSelfCallerId(r2Call.caller_id) || ageMs >= 55000) {
+                await deleteR2IncomingCall(env, ident);
+                continue;
+              }
+              const r2St = await readR2CallStatus(env, String(r2Call.room_id));
+              if (r2St && (r2St.status === "ended" || r2St.status === "declined" || r2St.status === "connected")) {
+                await deleteR2IncomingCall(env, ident);
+                continue;
+              }
+              if (r2Call.status === "calling" || r2Call.status === "ringing") {
+                return json({ has_incoming_call: true, call: r2Call });
+              }
+            } catch (_) {}
+          }
+        }
+
+        // 2. Fallback to KV only if KV get() quota is healthy and R2 had nothing
+        if (myIdentifiers.length > 0 && env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil && (!env.MEDIA_BUCKET || now >= isolateD1CooldownUntil)) {
           for (const ident of myIdentifiers) {
             try {
               const kvRes = await safeKvGet(env, `incoming_call:${ident}`);
@@ -13044,29 +13308,6 @@ export default {
                 if (kvCall && (kvCall.status === "calling" || kvCall.status === "ringing") && (now - Number(kvCall.created_at || 0)) < 55000) {
                   return json({ has_incoming_call: true, call: kvCall });
                 }
-              }
-            } catch (_) {}
-          }
-        }
-
-        // 2. Check R2 State Shield (_state/calls/incoming_*.json) — strongly consistent & instant even when D1 & KV are over daily quota!
-        if (myIdentifiers.length > 0 && env.MEDIA_BUCKET) {
-          for (const ident of myIdentifiers.slice(0, 4)) {
-            try {
-              const r2Call = await readR2IncomingCall(env, ident);
-              if (!r2Call || !r2Call.room_id) continue;
-              const ageMs = now - Number(r2Call.created_at || 0);
-              if (isSelfCallerId(r2Call.caller_id) || ageMs >= 55000) {
-                await deleteR2IncomingCall(env, ident);
-                continue;
-              }
-              const r2St = await readR2CallStatus(env, String(r2Call.room_id));
-              if (r2St && (r2St.status === "ended" || r2St.status === "declined" || r2St.status === "connected")) {
-                await deleteR2IncomingCall(env, ident);
-                continue;
-              }
-              if (r2Call.status === "calling" || r2Call.status === "ringing") {
-                return json({ has_incoming_call: true, call: r2Call });
               }
             } catch (_) {}
           }
@@ -13272,7 +13513,7 @@ export default {
         const mergedConvsMap = new Map<string, any>();
         let prevConvCacheCount = 0;
 
-        if (env.SESSIONS) {
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
           try {
             const delKeys = userIds.map((uid) => `deleted_convs:${uid}`);
             const storeKeys = userIds.map((uid) => `conv_store:${uid}`);
@@ -13393,10 +13634,10 @@ export default {
                 convRows = await queryD1Conversations();
                 d1Worked = true;
               } catch (d1Err2: any) {
-                if (isD1QuotaOrLockError(d1Err2)) isolateD1CooldownUntil = Date.now() + 600_000;
+                markD1QuotaError(d1Err2);
               }
-            } else if (isD1QuotaOrLockError(d1Err)) {
-              isolateD1CooldownUntil = Date.now() + 600_000;
+            } else {
+              markD1QuotaError(d1Err);
             }
           }
           for (const row of convRows) {
@@ -13445,7 +13686,7 @@ export default {
             }
             d1Worked = true;
           } catch (pmErr: any) {
-            if (isD1QuotaOrLockError(pmErr)) isolateD1CooldownUntil = Date.now() + 600_000;
+            markD1QuotaError(pmErr);
           }
         }
 
@@ -13862,7 +14103,7 @@ export default {
               });
             }
           } catch (e: any) {
-            if (isD1QuotaOrLockError(e)) isolateD1CooldownUntil = Date.now() + 600_000;
+            markD1QuotaError(e);
           }
         }
 
@@ -15118,6 +15359,20 @@ export default {
           inviteeRaw: inviteeId,
           privacyMode
         });
+
+        // Instant real-time Durable Object inbox push for room invites (works in D1/KV emergency mode!)
+        if (inviteeId && inviteeId !== "*") {
+          ctx.waitUntil(
+            pushEventToUserInbox(
+              env,
+              Array.isArray(invitePayload?.inviteeAliases) ? invitePayload.inviteeAliases : [inviteeId],
+              {
+                type: "inbox_room_invite",
+                invite: invitePayload
+              }
+            )
+          );
+        }
 
         return json({ success: true, invite: invitePayload });
       }
@@ -19420,66 +19675,89 @@ export default {
       const WEB_PROXY_VPS_CONFIG_KEY = "web_proxy_external_vps_url";
 
       const ensureAppConfigTable = async () => {
-        if (isolateAppConfigTableReady || !env.DB) return;
+        if (isolateAppConfigTableReady || !env.DB || Date.now() < isolateD1CooldownUntil) return;
         try {
           await env.DB.prepare(
             "CREATE TABLE IF NOT EXISTS app_config_store (config_key TEXT PRIMARY KEY, config_value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0)"
           ).run();
           isolateAppConfigTableReady = true;
-        } catch {}
+        } catch (e: any) {
+          markD1QuotaError(e);
+        }
       };
 
       const readAppConfigValue = async (key: string): Promise<string> => {
         if (isolateAppConfigCache.has(key)) {
-          return isolateAppConfigCache.get(key) || "";
+          const cached = isolateAppConfigCache.get(key) || "";
+          if (cached) return cached;
         }
-        if (env.DB) {
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
           try {
             await ensureAppConfigTable();
             const row: any = await env.DB.prepare(
               "SELECT config_value FROM app_config_store WHERE config_key = ? LIMIT 1"
-            ).bind(key).first().catch(() => null);
-            if (row && typeof row.config_value === "string") {
+            ).bind(key).first();
+            if (row && typeof row.config_value === "string" && row.config_value.length > 0) {
               isolateAppConfigCache.set(key, row.config_value);
               return row.config_value;
             }
-          } catch {}
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
         }
-        // One-way legacy read fallback from KV (never writes back to KV)
-        if (env.SESSIONS) {
-          try {
-            const legacy = await env.SESSIONS.get(key).catch(() => null);
-            if (typeof legacy === "string" && legacy.length > 0) {
-              isolateAppConfigCache.set(key, legacy);
-              if (env.DB) {
-                try {
-                  await ensureAppConfigTable();
-                  await env.DB.prepare(
-                    "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
-                  ).bind(key, legacy, Date.now()).run();
-                } catch {}
-              }
-              return legacy;
+        // R2 State Shield (strongly consistent, survives D1 & KV emergency mode!)
+        if (env.MEDIA_BUCKET) {
+          const r2Map = await readR2AppConfigMap(env, 10_000);
+          const r2Val = r2Map[key];
+          if (typeof r2Val === "string" && r2Val.length > 0) {
+            isolateAppConfigCache.set(key, r2Val);
+            return r2Val;
+          }
+        }
+        // Safe one-way legacy read fallback from KV (never writes back to KV)
+        if (env.SESSIONS && Date.now() >= isolateKvGetQuotaExceededUntil) {
+          const kvRes = await safeKvGet(env, key);
+          if (typeof kvRes.value === "string" && kvRes.value.length > 0) {
+            isolateAppConfigCache.set(key, kvRes.value);
+            if (env.MEDIA_BUCKET) {
+              writeR2AppConfigEntry(env, key, kvRes.value).catch(() => {});
             }
-          } catch {}
+            if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+              try {
+                await ensureAppConfigTable();
+                await env.DB.prepare(
+                  "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+                ).bind(key, kvRes.value, Date.now()).run();
+              } catch (e: any) {
+                markD1QuotaError(e);
+              }
+            }
+            return kvRes.value;
+          }
         }
         return "";
       };
 
       const writeAppConfigValue = async (key: string, value: string) => {
         isolateAppConfigCache.set(key, value);
-        if (env.DB) {
-          await ensureAppConfigTable();
-          if (value === "") {
-            await env.DB.prepare("DELETE FROM app_config_store WHERE config_key = ?").bind(key).run();
-          } else {
-            await env.DB.prepare(
-              "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
-            ).bind(key, value, Date.now()).run();
-          }
-          return;
+        if (env.MEDIA_BUCKET) {
+          await writeR2AppConfigEntry(env, key, value).catch(() => {});
         }
-        // Zero KV writes when D1 is available; memory cache stays populated if DB is absent in local tests
+        if (env.DB && Date.now() >= isolateD1CooldownUntil) {
+          try {
+            await ensureAppConfigTable();
+            if (value === "") {
+              await env.DB.prepare("DELETE FROM app_config_store WHERE config_key = ?").bind(key).run();
+            } else {
+              await env.DB.prepare(
+                "INSERT INTO app_config_store (config_key, config_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(config_key) DO UPDATE SET config_value = excluded.config_value, updated_at = excluded.updated_at"
+              ).bind(key, value, Date.now()).run();
+            }
+            return;
+          } catch (e: any) {
+            markD1QuotaError(e);
+          }
+        }
       };
 
       const loadBrowserProxyStore = async (): Promise<{ proxies: StoredBrowserProxy[]; activeId: string }> => {
@@ -19669,11 +19947,28 @@ export default {
 
       const loadMovieSitesStore = async (): Promise<StoredMovieSite[]> => {
         try {
+          // 1. Direct R2 State Shield (primary during D1/KV emergency mode, always fresh!)
+          if (env.MEDIA_BUCKET) {
+            const r2Sites = await readR2JsonState<any[]>(env, MOVIE_SITES_R2_KEY, 5_000);
+            if (Array.isArray(r2Sites) && r2Sites.length > 0) {
+              return r2Sites
+                .filter((item: any) => item && typeof item.id === "string" && typeof item.url === "string")
+                .map((item: any, idx: number) => ({
+                  id: String(item.id).trim(),
+                  name: String(item.name || "").trim().slice(0, 80) || "موقع أفلام",
+                  url: String(item.url).trim(),
+                  isEnabled: item.isEnabled !== false,
+                  sortOrder: Number.isFinite(Number(item.sortOrder)) ? Math.floor(Number(item.sortOrder)) : idx,
+                  updatedAt: Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : 0
+                }))
+                .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+            }
+          }
           const raw = await readAppConfigValue(MOVIE_SITES_CONFIG_KEY);
           if (!raw) return [];
           const parsed = JSON.parse(raw);
           if (!Array.isArray(parsed)) return [];
-          return parsed
+          const normalized = parsed
             .filter((item: any) => item && typeof item.id === "string" && typeof item.url === "string")
             .map((item: any, idx: number) => ({
               id: String(item.id).trim(),
@@ -19684,6 +19979,10 @@ export default {
               updatedAt: Number.isFinite(Number(item.updatedAt)) ? Number(item.updatedAt) : 0
             }))
             .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+          if (normalized.length > 0 && env.MEDIA_BUCKET) {
+            ctx.waitUntil(writeR2JsonState(env, MOVIE_SITES_R2_KEY, normalized));
+          }
+          return normalized;
         } catch {
           return [];
         }
@@ -19691,6 +19990,9 @@ export default {
 
       const saveMovieSitesStore = async (sites: StoredMovieSite[]) => {
         const sorted = [...sites].sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+        if (env.MEDIA_BUCKET) {
+          await writeR2JsonState(env, MOVIE_SITES_R2_KEY, sorted).catch(() => {});
+        }
         await writeAppConfigValue(MOVIE_SITES_CONFIG_KEY, JSON.stringify(sorted));
       };
 
@@ -19715,7 +20017,8 @@ export default {
       if (url.pathname === "/api/movie-sites" && method === "GET") {
         const sites = await loadMovieSitesStore();
         const enabled = sites.filter((s) => s.isEnabled);
-        return json({ success: true, sites: enabled });
+        const degraded = Date.now() < isolateD1CooldownUntil || Date.now() < isolateKvGetQuotaExceededUntil;
+        return json({ success: true, sites: enabled, degraded });
       }
 
       if (url.pathname === "/api/admin/movie-sites" && method === "GET") {

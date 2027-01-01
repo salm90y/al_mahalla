@@ -261,6 +261,8 @@ fun Ps1GamesRoomScreen(
 
     val downloadProgressMap = remember { mutableStateMapOf<String, Int>() }
     val downloadBytesMap = remember { mutableStateMapOf<String, Pair<Long, Long>>() }
+    val downloadErrorMap = remember { mutableStateMapOf<String, String>() }
+    val downloadAutoRetrySet = remember { mutableStateMapOf<String, Boolean>() }
     val activeDownloadCalls = remember { mutableStateMapOf<String, Call>() }
 
     // Embedded Multi-Console Core & Virtual Controller State
@@ -1881,6 +1883,7 @@ fun Ps1GamesRoomScreen(
 
     fun startDownloadingGame(game: Ps1GameItem, autoLaunchOnFinish: Boolean = false) {
         if (activeDownloadCalls.containsKey(game.id)) return
+        downloadErrorMap.remove(game.id)
         downloadProgressMap[game.id] = 0
         downloadBytesMap[game.id] = 0L to game.fileSize
         val call = Ps1GamesManager.downloadGame(
@@ -1892,9 +1895,11 @@ fun Ps1GamesRoomScreen(
             },
             onFinished = { ok, updated, err ->
                 activeDownloadCalls.remove(game.id)
-                downloadProgressMap.remove(game.id)
-                downloadBytesMap.remove(game.id)
                 if (ok && updated != null) {
+                    downloadAutoRetrySet.remove(game.id)
+                    downloadErrorMap.remove(game.id)
+                    downloadProgressMap.remove(game.id)
+                    downloadBytesMap.remove(game.id)
                     Toast.makeText(context, "تم تحميل «${updated.title}» بنجاح", Toast.LENGTH_SHORT).show()
                     reloadDownloaded()
                     selectedGame = updated
@@ -1906,8 +1911,38 @@ fun Ps1GamesRoomScreen(
                         startEmbeddedGame(updated, fromRemoteSync = true)
                     }
                 } else if (!err.isNullOrBlank()) {
-                    if (pendingAutoLaunchGameId == game.id) pendingAutoLaunchGameId = null
-                    Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    val alreadyRetried = downloadAutoRetrySet[game.id] == true
+                    val isCancel = err.contains("إلغاء")
+                    if (!isCancel && !alreadyRetried) {
+                        downloadAutoRetrySet[game.id] = true
+                        Ps1GamesManager.fetchCatalog(context) { catOk, freshList, _ ->
+                            val freshGame = if (catOk) {
+                                freshList.firstOrNull { it.id == game.id }
+                                    ?: freshList.firstOrNull { game.fileName.isNotBlank() && it.fileName.equals(game.fileName, ignoreCase = true) }
+                            } else null
+                            if (freshGame != null && freshGame.romUrl.isNotBlank()) {
+                                val retryIdx = catalogGames.indexOfFirst { it.id == freshGame.id }
+                                if (retryIdx >= 0) catalogGames[retryIdx] = freshGame
+                                startDownloadingGame(freshGame, autoLaunchOnFinish)
+                            } else {
+                                downloadProgressMap.remove(game.id)
+                                downloadBytesMap.remove(game.id)
+                                downloadErrorMap[game.id] = err
+                                if (pendingAutoLaunchGameId == game.id) pendingAutoLaunchGameId = null
+                                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    } else {
+                        downloadAutoRetrySet.remove(game.id)
+                        downloadProgressMap.remove(game.id)
+                        downloadBytesMap.remove(game.id)
+                        downloadErrorMap[game.id] = err
+                        if (pendingAutoLaunchGameId == game.id) pendingAutoLaunchGameId = null
+                        Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+                    }
+                } else {
+                    downloadProgressMap.remove(game.id)
+                    downloadBytesMap.remove(game.id)
                 }
             }
         )
@@ -1972,6 +2007,7 @@ fun Ps1GamesRoomScreen(
                 // 2. CLEAN TOP GAME DISPLAY STAGE — ZERO BUTTONS OR TOUCH OVERLAYS ON VIDEO SCREEN
                 val stageDownloadPct = selectedGame?.let { downloadProgressMap[it.id] }
                 val stageDownloadBytes = selectedGame?.let { downloadBytesMap[it.id] }
+                val stageDownloadErr = selectedGame?.let { downloadErrorMap[it.id] }.orEmpty()
                 Ps1EmbeddedStageBox(
                     selectedGame = selectedGame,
                     isGameRunning = isGameRunning,
@@ -1991,10 +2027,20 @@ fun Ps1GamesRoomScreen(
                     isDark = isDark,
                     onDismissError = {
                         emulatorErrorText = ""
+                        selectedGame?.let { downloadErrorMap.remove(it.id) }
                         coreManager.clearLastPs2CrashTrace()
                     },
                     onLaunchExternalPs2 = { localPath ->
                         launchExternalPs2Emulator(context, localPath)
+                    },
+                    downloadErrorText = stageDownloadErr,
+                    onRetryDownload = {
+                        val g = selectedGame ?: syncedRemoteGame
+                        if (g != null) {
+                            downloadAutoRetrySet.remove(g.id)
+                            downloadErrorMap.remove(g.id)
+                            startDownloadingGame(g, autoLaunchOnFinish = !isHost || syncedRemoteGame?.id == g.id)
+                        }
                     },
                     onPlayClick = {
                         if (!canControlGameRoom) {
@@ -3474,6 +3520,8 @@ private fun Ps1EmbeddedStageBox(
     isDark: Boolean,
     onDismissError: () -> Unit = {},
     onLaunchExternalPs2: (String) -> Unit = {},
+    downloadErrorText: String = "",
+    onRetryDownload: () -> Unit = {},
     onPlayClick: () -> Unit,
     onOpenStoreClick: () -> Unit
 ) {
@@ -3680,7 +3728,7 @@ private fun Ps1EmbeddedStageBox(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (emulatorErrorText.isNotBlank()) {
+                    if (emulatorErrorText.isNotBlank() || downloadErrorText.isNotBlank()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = Color(0xFF450A0A).copy(alpha = 0.88f),
@@ -3697,7 +3745,7 @@ private fun Ps1EmbeddedStageBox(
                                     verticalAlignment = Alignment.Top
                                 ) {
                                     Text(
-                                        text = emulatorErrorText,
+                                        text = if (downloadErrorText.isNotBlank()) downloadErrorText else emulatorErrorText,
                                         fontSize = 10.sp,
                                         lineHeight = 14.sp,
                                         fontFamily = TajawalFontFamily,
@@ -3715,6 +3763,30 @@ private fun Ps1EmbeddedStageBox(
                                             contentDescription = "إغلاق التنبيه",
                                             tint = Color(0xFFFCA5A5),
                                             modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                                if (downloadErrorText.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = onRetryDownload,
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.85f)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 3.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Refresh,
+                                            contentDescription = null,
+                                            tint = Color(0xFF7DD3FC),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            text = "إعادة المحاولة",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = TajawalFontFamily,
+                                            color = Color(0xFFBAE6FD)
                                         )
                                     }
                                 }
