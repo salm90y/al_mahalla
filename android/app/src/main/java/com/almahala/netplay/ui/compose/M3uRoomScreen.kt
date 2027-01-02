@@ -87,11 +87,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import coil.compose.AsyncImage
 import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.UserProfile
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.LocalVlessHttpProxy
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.VlessWsProxyEngine
 import com.almahala.netplay.network.ZegoCallManager
@@ -103,6 +107,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Credentials
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.DataInputStream
 import java.io.File
@@ -116,6 +121,7 @@ import java.net.URI
 import javax.net.SocketFactory
 import java.util.UUID
 import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -1217,6 +1223,7 @@ fun M3uRoomScreen(
         } catch (_: Throwable) {}
         onDispose {
             try { localView.isSoundEffectsEnabled = prevSound } catch (_: Throwable) {}
+            runCatching { LocalVlessHttpProxy.stop(clearActiveNode = true) }
         }
     }
 
@@ -4573,6 +4580,78 @@ private fun M3uWebBrowserSnifferDialog(
     val tunnelProxyFailureCount = remember { AtomicInteger(0) }
     val tunnelProxyTrippedUntilMs = remember { AtomicLong(0L) }
     val tunnelFallbackNotified = remember { AtomicBoolean(false) }
+    val vlessProxyOverrideActiveRef = remember { AtomicBoolean(false) }
+    val vlessLoopbackSupported = remember {
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) }.getOrDefault(false)
+    }
+
+    fun applyWebViewVlessProxyOverride(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        onApplied: ((Boolean) -> Unit)? = null
+    ) {
+        if (!VlessWsProxyEngine.isVlessWsTlsSupported(cfg)) {
+            onApplied?.invoke(false)
+            return
+        }
+        VlessWsProxyEngine.setActiveVlessNode(cfg)
+        if (!vlessLoopbackSupported) {
+            vlessProxyOverrideActiveRef.set(false)
+            onApplied?.invoke(false)
+            return
+        }
+        val port = LocalVlessHttpProxy.start(cfg)
+        if (port !in 1..65535) {
+            vlessProxyOverrideActiveRef.set(false)
+            onApplied?.invoke(false)
+            return
+        }
+        try {
+            val workerHost = runCatching { Uri.parse(workerBaseUrl).host?.trim().orEmpty() }.getOrDefault("")
+            val proxyBuilder = ProxyConfig.Builder()
+                .addProxyRule("127.0.0.1:$port")
+                .addBypassRule("127.0.0.1")
+                .addBypassRule("localhost")
+                .addBypassRule("<local>")
+            if (workerHost.isNotBlank()) {
+                proxyBuilder.addBypassRule(workerHost)
+            }
+            val proxyConfig = proxyBuilder.build()
+            vlessProxyOverrideActiveRef.set(true)
+            ProxyController.getInstance().setProxyOverride(
+                proxyConfig,
+                ContextCompat.getMainExecutor(context)
+            ) {
+                onApplied?.invoke(true)
+            }
+        } catch (_: Throwable) {
+            vlessProxyOverrideActiveRef.set(false)
+            onApplied?.invoke(false)
+        }
+    }
+
+    fun clearWebViewVlessProxyOverride(
+        stopLoopback: Boolean = true,
+        clearActiveNode: Boolean = true,
+        onCleared: (() -> Unit)? = null
+    ) {
+        val wasActive = vlessProxyOverrideActiveRef.getAndSet(false)
+        if (stopLoopback) {
+            runCatching { LocalVlessHttpProxy.stop(clearActiveNode = clearActiveNode) }
+        } else if (clearActiveNode) {
+            VlessWsProxyEngine.setActiveVlessNode(null)
+        }
+        if (wasActive && vlessLoopbackSupported) {
+            try {
+                ProxyController.getInstance().clearProxyOverride(
+                    ContextCompat.getMainExecutor(context)
+                ) {
+                    onCleared?.invoke()
+                }
+                return
+            } catch (_: Throwable) {}
+        }
+        onCleared?.invoke()
+    }
 
     fun loadAdminProxyFromServer(onResult: ((Boolean, CloudflareClient.RemoteBrowserProxyConfig?) -> Unit)? = null) {
         CloudflareClient.fetchActiveBrowserProxy(context) { ok, cfg ->
@@ -4602,9 +4681,18 @@ private fun M3uWebBrowserSnifferDialog(
                 tunnelProxyTrippedUntilMs.set(0L)
                 tunnelFallbackNotified.set(false)
                 proxyVerifiedOk = true
-                webViewRef.get()?.reload()
+                if (cfg.type == "vless" && VlessWsProxyEngine.isVlessWsTlsSupported(cfg)) {
+                    applyWebViewVlessProxyOverride(cfg) {
+                        webViewRef.get()?.reload()
+                    }
+                } else {
+                    clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                        webViewRef.get()?.reload()
+                    }
+                }
             } else if (isProxyEnabled && cfg == null) {
                 proxyVerifiedOk = false
+                clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
             }
         }
         loadVlessNodesFromServer()
@@ -4654,20 +4742,18 @@ private fun M3uWebBrowserSnifferDialog(
         val key = "${cfg.type}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password}|${cfg.uuid}|${cfg.sni}|${cfg.wsHost}|${cfg.wsPath}|${cfg.security}|${cfg.network}"
         return tunnelClientCache.getOrPut(key) {
             val builder = OkHttpClient.Builder()
-                .connectTimeout(7, TimeUnit.SECONDS)
-                .readTimeout(14, TimeUnit.SECONDS)
-                .writeTimeout(12, TimeUnit.SECONDS)
-                .callTimeout(18, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(false)
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .callTimeout(45, TimeUnit.SECONDS)
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .retryOnConnectionFailure(true)
 
             when (cfg.type) {
                 "vless" -> {
                     val vlessFactory = VlessWsProxyEngine.createVlessWsSocketFactory(cfg)
                     // Pass-through synthetic address preserves target hostname for remote DNS resolution inside VLESS
-                    val remoteDns = object : Dns {
-                        override fun lookup(hostname: String): List<InetAddress> =
-                            listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
-                    }
+                    val remoteDns = VlessWsProxyEngine.createRemoteDns()
                     builder.proxy(Proxy.NO_PROXY)
                         .dns(remoteDns)
                         .socketFactory(vlessFactory)
@@ -5074,25 +5160,39 @@ private fun M3uWebBrowserSnifferDialog(
                                 "البروكسي فعّال (${effectiveCfg.type.uppercase()} • ${effectiveCfg.host}:${effectiveCfg.port} • $ms ms)"
                             }
                             Toast.makeText(context, labelTxt, Toast.LENGTH_SHORT).show()
+                            if (effectiveCfg.type == "vless" && VlessWsProxyEngine.isVlessWsTlsSupported(effectiveCfg)) {
+                                applyWebViewVlessProxyOverride(effectiveCfg) {
+                                    runCatching { webViewRef.get()?.clearCache(false) }
+                                    webViewRef.get()?.reload()
+                                }
+                            } else {
+                                clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                                    runCatching { webViewRef.get()?.clearCache(false) }
+                                    webViewRef.get()?.reload()
+                                }
+                            }
                         } else {
                             proxyVerifiedOk = false
                             tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
                             tunnelFallbackNotified.set(true)
+                            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
                             Toast.makeText(
                                 context,
                                 "تعذر الاتصال عبر البروكسي ($detail) — تم التحويل التلقائي مؤقتاً",
                                 Toast.LENGTH_LONG
                             ).show()
+                            runCatching { webViewRef.get()?.clearCache(false) }
+                            webViewRef.get()?.reload()
                         }
-                        runCatching { webViewRef.get()?.clearCache(false) }
-                        webViewRef.get()?.reload()
                     }
                 } else if (localVps.isNotBlank()) {
                     isProxyChecking = false
                     proxyVerifiedOk = true
                     Toast.makeText(context, "تم تفعيل بروكسي VPS المحلي", Toast.LENGTH_SHORT).show()
-                    runCatching { webViewRef.get()?.clearCache(false) }
-                    webViewRef.get()?.reload()
+                    clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                        runCatching { webViewRef.get()?.clearCache(false) }
+                        webViewRef.get()?.reload()
+                    }
                 } else {
                     isProxyChecking = false
                     proxyVerifiedOk = false
@@ -5117,8 +5217,10 @@ private fun M3uWebBrowserSnifferDialog(
             tunnelProxyTrippedUntilMs.set(0L)
             tunnelFallbackNotified.set(false)
             Toast.makeText(context, "تم إيقاف البروكسي / توراي", Toast.LENGTH_SHORT).show()
-            runCatching { webViewRef.get()?.clearCache(false) }
-            webViewRef.get()?.reload()
+            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                runCatching { webViewRef.get()?.clearCache(false) }
+                webViewRef.get()?.reload()
+            }
         }
     }
 
@@ -5148,19 +5250,25 @@ private fun M3uWebBrowserSnifferDialog(
             if (ok) {
                 proxyVerifiedOk = true
                 vlessNodeTestResults = vlessNodeTestResults + (node.id to (true to "متصل ($ms ms)"))
-                Toast.makeText(
-                    context,
-                    "تم تشغيل توراي: ${node.label.ifBlank { node.host }} ($ms ms)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                applyWebViewVlessProxyOverride(node) { usedNativeProxy ->
+                    val modeTag = if (usedNativeProxy) "وضع كامل مثل NetMod" else "وضع احتياطي"
+                    Toast.makeText(
+                        context,
+                        "تم تشغيل توراي ($modeTag): ${node.label.ifBlank { node.host }} ($ms ms)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    runCatching { webViewRef.get()?.clearCache(false) }
+                    webViewRef.get()?.reload()
+                }
             } else {
                 proxyVerifiedOk = false
                 tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
                 vlessNodeTestResults = vlessNodeTestResults + (node.id to (false to detail))
+                clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
                 Toast.makeText(context, "تعذر الاتصال بعقدة توراي: $detail", Toast.LENGTH_LONG).show()
+                runCatching { webViewRef.get()?.clearCache(false) }
+                webViewRef.get()?.reload()
             }
-            runCatching { webViewRef.get()?.clearCache(false) }
-            webViewRef.get()?.reload()
         }
     }
 
@@ -5222,6 +5330,9 @@ private fun M3uWebBrowserSnifferDialog(
 
     DisposableEffect(Unit) {
         onDispose {
+            // Clear WebView ProxyOverride so other WebViews (e.g., YouTube) never hit a closed port,
+            // while keeping VlessWsProxyEngine's active node ref alive for ExoPlayer in this M3U room.
+            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = false)
             try {
                 webViewRef.get()?.apply {
                     stopLoading()
@@ -5388,7 +5499,7 @@ private fun M3uWebBrowserSnifferDialog(
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
-                                            Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp)
+                                            Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp, maxLines = 1)
                                         }
                                         IconButton(
                                             onClick = { VlessWsProxyEngine.copyVlessUri(context, node) },
@@ -5401,6 +5512,37 @@ private fun M3uWebBrowserSnifferDialog(
                                             modifier = Modifier.size(32.dp)
                                         ) {
                                             Icon(Icons.Default.OpenInNew, contentDescription = "فتح في تطبيق توراي", tint = Color(0xFF06B6D4), modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    if (wsSupported) {
+                                        val probeTargetUrl = addressText.trim().takeIf {
+                                            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+                                        } ?: "https://movie.vodu.me/"
+                                        val probeHostLabel = runCatching { Uri.parse(probeTargetUrl).host.orEmpty() }
+                                            .getOrDefault("")
+                                            .ifBlank { "movie.vodu.me" }
+                                        OutlinedButton(
+                                            onClick = {
+                                                testingVlessNodeId = node.id
+                                                coroutineScope.launch(Dispatchers.IO) {
+                                                    val (ok, _, msg) = VlessWsProxyEngine.probeUrlThroughVless(node, probeTargetUrl)
+                                                    withContext(Dispatchers.Main) {
+                                                        testingVlessNodeId = null
+                                                        vlessNodeTestResults = vlessNodeTestResults + (node.id to (ok to msg))
+                                                    }
+                                                }
+                                            },
+                                            enabled = !isTestingThis,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                            modifier = Modifier.fillMaxWidth().height(32.dp)
+                                        ) {
+                                            Text(
+                                                text = "فحص الوصول إلى $probeHostLabel",
+                                                fontFamily = TajawalFontFamily,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                     }
                                 }
@@ -5421,8 +5563,10 @@ private fun M3uWebBrowserSnifferDialog(
                             tunnelProxyTrippedUntilMs.set(0L)
                             showV2RaySheet = false
                             Toast.makeText(context, "تم إيقاف نفق توراي", Toast.LENGTH_SHORT).show()
-                            runCatching { webViewRef.get()?.clearCache(false) }
-                            webViewRef.get()?.reload()
+                            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                                runCatching { webViewRef.get()?.clearCache(false) }
+                                webViewRef.get()?.reload()
+                            }
                         }
                     ) {
                         Text("إيقاف توراي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
@@ -6139,7 +6283,8 @@ private fun M3uWebBrowserSnifferDialog(
 
                                                         private fun buildProxyHttpResponse(
                                                             resp: okhttp3.Response,
-                                                            isCloudflareProxy: Boolean
+                                                            isCloudflareProxy: Boolean,
+                                                            requestOrigin: String = ""
                                                         ): WebResourceResponse? {
                                                             val body = resp.body
                                                             if (body == null || resp.code !in 200..599 || resp.code == 204 || resp.code == 304) {
@@ -6156,15 +6301,20 @@ private fun M3uWebBrowserSnifferDialog(
                                                                 .trim()
                                                                 .ifBlank { "UTF-8" }
                                                             val contentEncoding = resp.header("Content-Encoding").orEmpty().trim().lowercase()
+                                                            val canDecompressEncoding = contentEncoding.isEmpty() ||
+                                                                contentEncoding == "gzip" ||
+                                                                contentEncoding == "deflate"
                                                             val headersMap = HashMap<String, String>()
+                                                            var hasAcao = false
                                                             resp.headers.forEach { (hk, hv) ->
                                                                 val hkl = hk.lowercase()
+                                                                if (hkl == "access-control-allow-origin") hasAcao = true
                                                                 val excluded = hkl == "x-frame-options" ||
                                                                     hkl == "content-security-policy" ||
                                                                     hkl == "content-security-policy-report-only" ||
-                                                                    hkl == "content-encoding" ||
+                                                                    (hkl == "content-encoding" && canDecompressEncoding) ||
                                                                     hkl == "transfer-encoding" ||
-                                                                    hkl == "content-length" ||
+                                                                    (hkl == "content-length" && canDecompressEncoding) ||
                                                                     (isCloudflareProxy && (
                                                                         hkl == "cross-origin-opener-policy" ||
                                                                             hkl == "cross-origin-embedder-policy" ||
@@ -6177,11 +6327,19 @@ private fun M3uWebBrowserSnifferDialog(
                                                                     headersMap[hk] = hv
                                                                 }
                                                             }
-                                                            headersMap["Access-Control-Allow-Origin"] = "*"
-                                                            val stream = if (contentEncoding == "gzip") {
-                                                                runCatching { GZIPInputStream(body.byteStream()) }.getOrElse { body.byteStream() }
-                                                            } else {
-                                                                body.byteStream()
+                                                            if (!hasAcao && isCloudflareProxy) {
+                                                                if (requestOrigin.isNotBlank()) {
+                                                                    headersMap["Access-Control-Allow-Origin"] = requestOrigin
+                                                                    headersMap["Access-Control-Allow-Credentials"] = "true"
+                                                                    headersMap["Vary"] = "Origin"
+                                                                } else {
+                                                                    headersMap["Access-Control-Allow-Origin"] = "*"
+                                                                }
+                                                            }
+                                                            val stream = when (contentEncoding) {
+                                                                "gzip" -> runCatching { GZIPInputStream(body.byteStream()) }.getOrElse { body.byteStream() }
+                                                                "deflate" -> runCatching { InflaterInputStream(body.byteStream()) }.getOrElse { body.byteStream() }
+                                                                else -> body.byteStream()
                                                             }
                                                             return WebResourceResponse(
                                                                 mime,
@@ -6274,8 +6432,18 @@ private fun M3uWebBrowserSnifferDialog(
                                                             val activeVps = customVpsProxyUrlRef.get().trim().trimEnd('/')
                                                                 .ifBlank { if (adminCfg?.type == "vps") adminCfg.vpsUrl.trim().trimEnd('/') else "" }
 
+                                                            // When Chromium native ProxyController override is active for VLESS,
+                                                            // let Chromium itself handle TLS, HTTP/2, Brotli, POST/PUT/OPTIONS, CORS, Cookies, and WebSockets directly!
+                                                            if (vlessProxyOverrideActiveRef.get() && LocalVlessHttpProxy.isRunning()) {
+                                                                return super.shouldInterceptRequest(view, request)
+                                                            }
                                                             val activeTunnelUsable = isTunnelProxy &&
                                                                 System.currentTimeMillis() >= tunnelProxyTrippedUntilMs.get()
+                                                            val reqOrigin = request?.requestHeaders?.entries
+                                                                ?.firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+                                                                ?.value
+                                                                ?.trim()
+                                                                .orEmpty()
                                                             if (
                                                                 proxyEnabledRef.get() &&
                                                                 (reqMethod.equals("GET", ignoreCase = true) || reqMethod.equals("HEAD", ignoreCase = true)) &&
@@ -6325,7 +6493,7 @@ private fun M3uWebBrowserSnifferDialog(
                                                                             }
                                                                             return null
                                                                         }
-                                                                        val webResp = buildProxyHttpResponse(resp, isCloudflareProxy = false)
+                                                                        val webResp = buildProxyHttpResponse(resp, isCloudflareProxy = false, requestOrigin = reqOrigin)
                                                                         if (webResp != null) return webResp
                                                                     } else {
                                                                         val manualParam = if (isMainFrame) "&manual_redirect=1" else ""
@@ -6410,28 +6578,28 @@ private fun M3uWebBrowserSnifferDialog(
                                                                             resp.close()
                                                                             return super.shouldInterceptRequest(view, request)
                                                                         }
-                                                                        val webResp = buildProxyHttpResponse(resp, isCloudflareProxy = true)
+                                                                        val webResp = buildProxyHttpResponse(resp, isCloudflareProxy = true, requestOrigin = reqOrigin)
                                                                         if (webResp != null) return webResp
                                                                     }
                                                                 } catch (_: Throwable) {
-                                                                    if (activeTunnelUsable) {
+                                                                    if (activeTunnelUsable && isMainFrame) {
                                                                         val fails = tunnelProxyFailureCount.incrementAndGet()
-                                                                        if (fails >= 3) {
-                                                                            tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
+                                                                        if (fails >= 5) {
+                                                                            tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 15_000L)
                                                                             if (tunnelFallbackNotified.compareAndSet(false, true)) {
                                                                                 mainHandler.post {
                                                                                     Toast.makeText(
                                                                                         context,
-                                                                                        "البروكسي غير مستجيب — تم التحويل التلقائي لمدة 30 ثانية",
+                                                                                        "البروكسي غير مستجيب — تم التحويل التلقائي لمدة 15 ثانية",
                                                                                         Toast.LENGTH_SHORT
                                                                                     ).show()
                                                                                 }
                                                                             }
-                                                                        } else if (isMainFrame) {
+                                                                        } else {
                                                                             mainHandler.post {
                                                                                 Toast.makeText(
                                                                                     context,
-                                                                                    "تعذر الاتصال عبر البروكسي، جاري التحميل المباشر...",
+                                                                                    "تعذر الاتصال عبر البروكسي، جاري إعادة المحاولة...",
                                                                                     Toast.LENGTH_SHORT
                                                                                 ).show()
                                                                             }

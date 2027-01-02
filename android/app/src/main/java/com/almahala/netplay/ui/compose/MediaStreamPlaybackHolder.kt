@@ -36,6 +36,8 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
@@ -45,6 +47,7 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.VlessWsProxyEngine
 import com.almahala.netplay.network.YouTubePlaybackService
 import com.almahala.netplay.network.ZegoCallManager
 import kotlinx.coroutines.CoroutineScope
@@ -577,11 +580,17 @@ object MediaStreamPlaybackHolder {
             }
 
             val ua = resolveUserAgentForStream(rawOriginalUrl)
-            val httpFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent(ua)
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(10000)
-                .setReadTimeoutMs(15000)
+            val activeVless = VlessWsProxyEngine.getActiveVlessNode()
+            val httpFactory: HttpDataSource.Factory = if (activeVless != null && VlessWsProxyEngine.isVlessWsTlsSupported(activeVless)) {
+                OkHttpDataSource.Factory(VlessWsProxyEngine.createVlessHttpClientForMedia(activeVless))
+                    .setUserAgent(ua)
+            } else {
+                DefaultHttpDataSource.Factory()
+                    .setUserAgent(ua)
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(10000)
+                    .setReadTimeoutMs(15000)
+            }
 
             val mediaSourceFactory = if (preferHls) {
                 HlsMediaSource.Factory(httpFactory)

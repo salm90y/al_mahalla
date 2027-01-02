@@ -19,14 +19,21 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
+import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
+import okhttp3.Dns
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import java.net.Proxy
 
 /**
  * Real pure-Kotlin VLESS v0 over WebSocket+TLS (wss://) client engine.
@@ -37,7 +44,47 @@ object VlessWsProxyEngine {
 
     private const val WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     private val UUID_REGEX = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", RegexOption.IGNORE_CASE)
+    private val IPV6_LITERAL_REGEX = Regex("^[0-9a-fA-F:]+$")
     private val random = SecureRandom()
+    private val activeVlessNodeRef = AtomicReference<CloudflareClient.RemoteBrowserProxyConfig?>(null)
+
+    fun setActiveVlessNode(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
+        activeVlessNodeRef.set(cfg)
+    }
+
+    fun getActiveVlessNode(): CloudflareClient.RemoteBrowserProxyConfig? = activeVlessNodeRef.get()
+
+    /**
+     * Pass-through DNS returning a synthetic address carrying the original hostname so zero
+     * local DNS lookups occur and VlessWsTunnelSocket resolves the domain remotely on the server.
+     */
+    fun createRemoteDns(): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> =
+            listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+    }
+
+    /**
+     * Creates an OkHttpClient routed strictly through the given VLESS+WS+TLS node using
+     * HTTP/1.1 + retry for maximum stability across WS/TLS tunnels (e.g., Media3 ExoPlayer).
+     */
+    fun createVlessHttpClientForMedia(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        connectTimeoutSec: Long = 12L,
+        readTimeoutSec: Long = 30L
+    ): OkHttpClient {
+        return OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(createRemoteDns())
+            .socketFactory(createVlessWsSocketFactory(cfg))
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(15L, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun isVlessWsTlsSupported(cfg: CloudflareClient.RemoteBrowserProxyConfig?): Boolean {
         if (cfg == null) return false
@@ -254,6 +301,93 @@ object VlessWsProxyEngine {
         }
     }
 
+    /**
+     * Probes an arbitrary HTTP/HTTPS URL (e.g. https://movie.vodu.me/) directly through
+     * the VLESS v0 + WebSocket + TLS tunnel and reports the real HTTP status code and latency.
+     */
+    fun probeUrlThroughVless(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        rawUrl: String
+    ): Triple<Boolean, Long, String> {
+        if (!isVlessWsTlsSupported(cfg)) {
+            val net = cfg.network.uppercase().ifBlank { "UNKNOWN" }
+            val sec = cfg.security.uppercase().ifBlank { "UNKNOWN" }
+            return Triple(false, 0L, "الوضع المدمج يدعم VLESS+WS+TLS فقط ($net/$sec)")
+        }
+        val cleanUrl = rawUrl.trim().let {
+            if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) it
+            else "https://$it"
+        }
+        val uri = runCatching { URI(cleanUrl) }.getOrNull()
+            ?: return Triple(false, 0L, "الرابط غير صالح للفحص")
+        val host = uri.host?.trim().orEmpty()
+        if (host.isBlank()) return Triple(false, 0L, "تعذر تحديد اسم الموقع")
+        val isHttps = uri.scheme.equals("https", ignoreCase = true)
+        val port = if (uri.port in 1..65535) uri.port else if (isHttps) 443 else 80
+        val path = uri.rawPath.orEmpty().ifEmpty { "/" }.let { p ->
+            if (!uri.rawQuery.isNullOrEmpty()) "$p?${uri.rawQuery}" else p
+        }
+        val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
+
+        val startMs = System.currentTimeMillis()
+        var tunnelSock: Socket? = null
+        var targetTls: SSLSocket? = null
+        return try {
+            val factory = createVlessWsSocketFactory(cfg)
+            val s = factory.createSocket()
+            tunnelSock = s
+            s.soTimeout = 10_000
+            s.connect(InetSocketAddress.createUnresolved(host, port), 10_000)
+
+            val ioSock: Socket = if (isHttps) {
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val wrapped = sslFactory.createSocket(s, host, port, true) as SSLSocket
+                targetTls = wrapped
+                wrapped.soTimeout = 10_000
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching {
+                        val params = wrapped.sslParameters
+                        params.serverNames = listOf(SNIHostName(host))
+                        wrapped.sslParameters = params
+                    }
+                }
+                wrapped.startHandshake()
+                wrapped
+            } else {
+                s
+            }
+
+            val req = buildString {
+                append("GET $path HTTP/1.1\r\n")
+                append("Host: $hostHeader\r\n")
+                append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\r\n")
+                append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n")
+                append("Accept-Language: ar,en-US;q=0.9,en;q=0.8\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            ioSock.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
+            ioSock.getOutputStream().flush()
+
+            val statusLine = readAsciiLine(ioSock.getInputStream(), 4096)
+            val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            when {
+                code != null && code in 200..399 -> Triple(true, ms, "$host: HTTP $code ($ms ms)")
+                code != null -> Triple(false, ms, "$host: رفض/خطأ HTTP $code ($ms ms)")
+                else -> Triple(false, ms, "$host: بدون رد صالح (${statusLine.take(36).ifBlank { "EOF" }})")
+            }
+        } catch (_: javax.net.ssl.SSLHandshakeException) {
+            Triple(false, System.currentTimeMillis() - startMs, "$host: فشل مصافحة TLS")
+        } catch (_: java.net.SocketTimeoutException) {
+            Triple(false, System.currentTimeMillis() - startMs, "$host: انتهت المهلة عبر توراي")
+        } catch (e: Throwable) {
+            Triple(false, System.currentTimeMillis() - startMs, "$host: ${e.message?.take(55) ?: "تعذر الوصول"}")
+        } finally {
+            runCatching { targetTls?.close() }
+            runCatching { tunnelSock?.close() }
+        }
+    }
+
     private fun uuidToBytes(uuid: String): ByteArray {
         val hex = uuid.trim().replace("-", "")
         if (hex.length != 32) throw IOException("معرف UUID غير صالح")
@@ -301,6 +435,18 @@ object VlessWsProxyEngine {
         private var wsOutput: OutputStream? = null
         @Volatile
         private var closedFlag = false
+        @Volatile
+        private var remoteHostName: String = ""
+        @Volatile
+        private var remotePortNum: Int = 0
+        @Volatile
+        private var inputShutdownFlag = false
+        @Volatile
+        private var outputShutdownFlag = false
+        @Volatile
+        private var tcpNoDelayFlag = true
+        @Volatile
+        private var keepAliveFlag = true
         private val writeLock = Any()
 
         override fun connect(endpoint: SocketAddress, timeout: Int) {
@@ -311,10 +457,13 @@ object VlessWsProxyEngine {
             if (destHost.isEmpty() || destPort !in 1..65535) {
                 throw IOException("بيانات الوجهة غير صالحة لنفق توراي")
             }
+            remoteHostName = destHost
+            remotePortNum = destPort
 
-            val connectMs = if (timeout > 0) timeout.coerceIn(2000, 12_000) else 7000
+            val connectMs = if (timeout > 0) timeout.coerceIn(2500, 15_000) else 10_000
             val tcp = Socket()
-            tcp.tcpNoDelay = true
+            tcp.tcpNoDelay = tcpNoDelayFlag
+            tcp.keepAlive = keepAliveFlag
             tcp.connect(InetSocketAddress(serverHost, serverPort), connectMs)
             tcp.soTimeout = connectMs
 
@@ -397,7 +546,7 @@ object VlessWsProxyEngine {
 
                 // Clear short handshake timeout for streaming reads
                 val desiredSoTimeout = runCatching { super.getSoTimeout() }.getOrDefault(0)
-                transport.soTimeout = if (desiredSoTimeout > 0) desiredSoTimeout else 30_000
+                transport.soTimeout = if (desiredSoTimeout > 0) desiredSoTimeout else 45_000
             } catch (e: Throwable) {
                 runCatching { transport.close() }
                 underlying = null
@@ -415,9 +564,10 @@ object VlessWsProxyEngine {
             out.write(destPort and 0xFF)
 
             val ipv4 = parseIpv4Bytes(destHost)
-            val ipv6 = if (ipv4 == null && destHost.contains(":")) {
+            val bareHost = destHost.trim('[', ']')
+            val ipv6 = if (ipv4 == null && bareHost.contains(":") && IPV6_LITERAL_REGEX.matches(bareHost)) {
                 runCatching {
-                    val addr = InetAddress.getByName(destHost.trim('[', ']'))
+                    val addr = InetAddress.getByName(bareHost)
                     if (addr.address.size == 16) addr.address else null
                 }.getOrNull()
             } else null
@@ -474,9 +624,58 @@ object VlessWsProxyEngine {
 
         override fun getSoTimeout(): Int = underlying?.soTimeout ?: super.getSoTimeout()
 
+        override fun getInetAddress(): InetAddress? {
+            val rh = remoteHostName
+            return if (rh.isNotBlank()) {
+                runCatching { InetAddress.getByAddress(rh, byteArrayOf(10, 0, 0, 1)) }.getOrNull()
+                    ?: underlying?.inetAddress
+            } else {
+                underlying?.inetAddress
+            }
+        }
+
+        override fun getPort(): Int = if (remotePortNum > 0) remotePortNum else underlying?.port ?: 0
+
+        override fun getRemoteSocketAddress(): SocketAddress? {
+            val rh = remoteHostName
+            val rp = remotePortNum
+            return if (rh.isNotBlank() && rp > 0) {
+                InetSocketAddress.createUnresolved(rh, rp)
+            } else {
+                underlying?.remoteSocketAddress
+            }
+        }
+
+        override fun getLocalAddress(): InetAddress =
+            underlying?.localAddress ?: InetAddress.getLoopbackAddress()
+
+        override fun getLocalPort(): Int = underlying?.localPort ?: 0
+
+        override fun setTcpNoDelay(on: Boolean) {
+            tcpNoDelayFlag = on
+            runCatching { underlying?.tcpNoDelay = on }
+        }
+
+        override fun getTcpNoDelay(): Boolean =
+            runCatching { underlying?.tcpNoDelay }.getOrNull() ?: tcpNoDelayFlag
+
+        override fun setKeepAlive(on: Boolean) {
+            keepAliveFlag = on
+            runCatching { underlying?.keepAlive = on }
+        }
+
+        override fun getKeepAlive(): Boolean =
+            runCatching { underlying?.keepAlive }.getOrNull() ?: keepAliveFlag
+
+        override fun isInputShutdown(): Boolean = inputShutdownFlag || closedFlag
+
+        override fun isOutputShutdown(): Boolean = outputShutdownFlag || closedFlag
+
         override fun close() {
             if (closedFlag) return
             closedFlag = true
+            inputShutdownFlag = true
+            outputShutdownFlag = true
             val u = underlying
             if (u != null) {
                 runCatching {
@@ -493,11 +692,14 @@ object VlessWsProxyEngine {
         }
 
         override fun shutdownInput() {
-            runCatching { underlying?.shutdownInput() }
+            inputShutdownFlag = true
+            // Do not forcibly close underlying transport so server writes/close handshakes settle cleanly.
         }
 
         override fun shutdownOutput() {
-            runCatching { underlying?.shutdownOutput() }
+            outputShutdownFlag = true
+            runCatching { wsOutput?.flush() }
+            // Keep WS+TLS socket open so the tunneled server can finish sending its full HTTP response.
         }
     }
 

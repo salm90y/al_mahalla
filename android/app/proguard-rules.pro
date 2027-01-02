@@ -63,6 +63,8 @@
 -keepclassmembers class * extends android.webkit.WebView { public *; }
 -keepclassmembers class * extends android.webkit.WebViewClient { public *; }
 -keepclassmembers class * extends android.webkit.WebChromeClient { public *; }
+-keep class androidx.webkit.** { *; }
+-dontwarn androidx.webkit.**
 
 # OkHttp & Coroutines
 -dontwarn okhttp3.**

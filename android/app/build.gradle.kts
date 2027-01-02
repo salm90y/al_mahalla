@@ -228,9 +228,12 @@ dependencies {
     implementation("io.agora.rtc:full-rtc-basic:4.6.4")
     implementation("io.agora.rtc:ains:4.6.4")
     implementation("io.agora.rtc:full-video-codec-enc:4.6.4")
-    // Media3 ExoPlayer + HLS for reliable M3U / IPTV video + audio decoding
+    // Media3 ExoPlayer + HLS + OkHttp data source for reliable M3U / IPTV video + audio decoding
     implementation("androidx.media3:media3-exoplayer:1.3.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.3.1")
+    // WebView ProxyController support (minSdk 21 safe with WebViewFeature check)
+    implementation("androidx.webkit:webkit:1.10.0")
     
     // Compose
     val composeBom = platform("androidx.compose:compose-bom:2024.02.00")
