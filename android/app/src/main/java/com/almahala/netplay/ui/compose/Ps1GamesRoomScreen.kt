@@ -3787,6 +3787,10 @@ private fun Ps1EmbeddedStageBox(
             else -> null
         }
     }
+    val isNdsGameActive = remember(selectedGame?.platform, isGameRunning) {
+        val p = selectedGame?.platform?.trim()?.lowercase().orEmpty()
+        p == "nds" || p == "ds" || p == "nds_desmume" || (isGameRunning && NativeCoreBridge.safeIsNdsCore())
+    }
 
     DisplayEnhancementEffect()
     val clarityNow = DisplayEnhancementPrefs.clarityState
