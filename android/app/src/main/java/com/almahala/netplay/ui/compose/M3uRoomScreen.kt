@@ -4689,6 +4689,7 @@ private fun M3uWebBrowserSnifferDialog(
     val tunnelProxyTrippedUntilMs = remember { AtomicLong(0L) }
     val tunnelFallbackNotified = remember { AtomicBoolean(false) }
     val vlessProxyOverrideActiveRef = remember { AtomicBoolean(false) }
+    val isDisposedRef = remember { AtomicBoolean(false) }
     val vlessLoopbackSupported = remember {
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) }.getOrDefault(false)
     }
@@ -4707,33 +4708,66 @@ private fun M3uWebBrowserSnifferDialog(
             onApplied?.invoke(false)
             return
         }
-        val port = LocalVlessHttpProxy.start(cfg)
-        if (port !in 1..65535) {
-            vlessProxyOverrideActiveRef.set(false)
-            onApplied?.invoke(false)
-            return
-        }
-        try {
-            val workerHost = runCatching { Uri.parse(workerBaseUrl).host?.trim().orEmpty() }.getOrDefault("")
-            val proxyBuilder = ProxyConfig.Builder()
-                .addProxyRule("127.0.0.1:$port")
-                .addBypassRule("127.0.0.1")
-                .addBypassRule("localhost")
-                .addBypassRule("<local>")
-            if (workerHost.isNotBlank()) {
-                proxyBuilder.addBypassRule(workerHost)
+        coroutineScope.launch(Dispatchers.IO) {
+            val port = LocalVlessHttpProxy.start(cfg)
+            val selfOk = if (port in 1..65535) {
+                LocalVlessHttpProxy.selfTestLoopback(port, timeoutMs = 8_000).first
+            } else {
+                false
             }
-            val proxyConfig = proxyBuilder.build()
-            vlessProxyOverrideActiveRef.set(true)
-            ProxyController.getInstance().setProxyOverride(
-                proxyConfig,
-                ContextCompat.getMainExecutor(context)
-            ) {
-                onApplied?.invoke(true)
+            if (!selfOk) {
+                runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
+                withContext(Dispatchers.Main) {
+                    if (isDisposedRef.get()) return@withContext
+                    val wasActive = vlessProxyOverrideActiveRef.getAndSet(false)
+                    var scheduledClear = false
+                    if (wasActive && vlessLoopbackSupported) {
+                        scheduledClear = runCatching {
+                            ProxyController.getInstance().clearProxyOverride(
+                                ContextCompat.getMainExecutor(context)
+                            ) {
+                                onApplied?.invoke(false)
+                            }
+                            true
+                        }.getOrDefault(false)
+                    }
+                    if (!scheduledClear) {
+                        onApplied?.invoke(false)
+                    }
+                }
+                return@launch
             }
-        } catch (_: Throwable) {
-            vlessProxyOverrideActiveRef.set(false)
-            onApplied?.invoke(false)
+            withContext(Dispatchers.Main) {
+                if (isDisposedRef.get()) {
+                    runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
+                    return@withContext
+                }
+                try {
+                    val workerHost = runCatching { Uri.parse(workerBaseUrl).host?.trim().orEmpty() }.getOrDefault("")
+                    val proxyBuilder = ProxyConfig.Builder()
+                        .addProxyRule("http://127.0.0.1:$port")
+                        .addBypassRule("127.0.0.1")
+                        .addBypassRule("localhost")
+                        .addBypassRule("<local>")
+                    if (workerHost.isNotBlank() && !workerHost.contains("/") && !workerHost.contains(":")) {
+                        proxyBuilder.addBypassRule(workerHost)
+                    }
+                    val proxyConfig = proxyBuilder.build()
+                    vlessProxyOverrideActiveRef.set(true)
+                    ProxyController.getInstance().setProxyOverride(
+                        proxyConfig,
+                        ContextCompat.getMainExecutor(context)
+                    ) {
+                        if (!isDisposedRef.get()) {
+                            onApplied?.invoke(true)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    vlessProxyOverrideActiveRef.set(false)
+                    runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
+                    onApplied?.invoke(false)
+                }
+            }
         }
     }
 
@@ -4788,12 +4822,13 @@ private fun M3uWebBrowserSnifferDialog(
                 tunnelProxyFailureCount.set(0)
                 tunnelProxyTrippedUntilMs.set(0L)
                 tunnelFallbackNotified.set(false)
-                proxyVerifiedOk = true
                 if (cfg.type == "vless" && VlessWsProxyEngine.isVlessWsTlsSupported(cfg)) {
-                    applyWebViewVlessProxyOverride(cfg) {
+                    applyWebViewVlessProxyOverride(cfg) { usedNativeProxy ->
+                        proxyVerifiedOk = usedNativeProxy || VlessWsProxyEngine.getActiveVlessNode() != null
                         webViewRef.get()?.reload()
                     }
                 } else {
+                    proxyVerifiedOk = true
                     clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
                         webViewRef.get()?.reload()
                     }
@@ -5289,9 +5324,9 @@ private fun M3uWebBrowserSnifferDialog(
                             tunnelProxyTrippedUntilMs.set(0L)
                             proxyVerifiedOk = true
                             val labelTxt = if (effectiveCfg.type == "vless") {
-                                "توراي فعّال (${effectiveCfg.label.ifBlank { effectiveCfg.sni.ifBlank { effectiveCfg.host } }} • $ms ms)"
+                                "توراي فعّال ($ms ms)"
                             } else {
-                                "البروكسي فعّال (${effectiveCfg.type.uppercase()} • ${effectiveCfg.host}:${effectiveCfg.port} • $ms ms)"
+                                "البروكسي فعّال ($ms ms)"
                             }
                             Toast.makeText(context, labelTxt, Toast.LENGTH_SHORT).show()
                             if (effectiveCfg.type == "vless" && VlessWsProxyEngine.isVlessWsTlsSupported(effectiveCfg)) {
@@ -5312,7 +5347,7 @@ private fun M3uWebBrowserSnifferDialog(
                             clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
                             Toast.makeText(
                                 context,
-                                "تعذر الاتصال عبر البروكسي ($detail) — تم التحويل التلقائي مؤقتاً",
+                                "تعذر الاتصال بالخادم المشفّر — تم التحويل التلقائي مؤقتاً",
                                 Toast.LENGTH_LONG
                             ).show()
                             runCatching { webViewRef.get()?.clearCache(false) }
@@ -5362,10 +5397,9 @@ private fun M3uWebBrowserSnifferDialog(
         if (!VlessWsProxyEngine.isVlessWsTlsSupported(node)) {
             Toast.makeText(
                 context,
-                "هذه العقدة (${node.network.uppercase()}/${node.security.uppercase()}) تعمل عبر تطبيق توراي الخارجي — جاري فتحها",
+                "هذا الخادم غير متاح في الوضع المدمج",
                 Toast.LENGTH_LONG
             ).show()
-            VlessWsProxyEngine.openInExternalV2RayApp(context, node)
             return
         }
         cfBlockedHosts.clear()
@@ -5385,10 +5419,10 @@ private fun M3uWebBrowserSnifferDialog(
                 proxyVerifiedOk = true
                 vlessNodeTestResults = vlessNodeTestResults + (node.id to (true to "متصل ($ms ms)"))
                 applyWebViewVlessProxyOverride(node) { usedNativeProxy ->
-                    val modeTag = if (usedNativeProxy) "وضع كامل مثل NetMod" else "وضع احتياطي"
+                    val modeTag = if (usedNativeProxy) "وضع كامل" else "وضع احتياطي"
                     Toast.makeText(
                         context,
-                        "تم تشغيل توراي ($modeTag): ${node.label.ifBlank { node.host }} ($ms ms)",
+                        "تم تشغيل توراي ($modeTag) ($ms ms)",
                         Toast.LENGTH_SHORT
                     ).show()
                     runCatching { webViewRef.get()?.clearCache(false) }
@@ -5399,7 +5433,7 @@ private fun M3uWebBrowserSnifferDialog(
                 tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
                 vlessNodeTestResults = vlessNodeTestResults + (node.id to (false to detail))
                 clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
-                Toast.makeText(context, "تعذر الاتصال بعقدة توراي: $detail", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "تعذر الاتصال بخادم توراي: $detail", Toast.LENGTH_LONG).show()
                 runCatching { webViewRef.get()?.clearCache(false) }
                 webViewRef.get()?.reload()
             }
@@ -5464,6 +5498,7 @@ private fun M3uWebBrowserSnifferDialog(
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposedRef.set(true)
             // Clear WebView ProxyOverride so other WebViews (e.g., YouTube) never hit a closed port,
             // while keeping VlessWsProxyEngine's active node ref alive for ExoPlayer in this M3U room.
             clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = false)
@@ -5493,7 +5528,7 @@ private fun M3uWebBrowserSnifferDialog(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Default.Bolt, contentDescription = null, tint = Color(0xFF06B6D4))
                         Text(
-                            text = "توراي (V2Ray / VLESS)",
+                            text = "اتصال توراي",
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.sp,
@@ -5524,7 +5559,7 @@ private fun M3uWebBrowserSnifferDialog(
                             color = textSecondary
                         )
                     } else {
-                        vlessNodes.forEach { node ->
+                        vlessNodes.forEachIndexed { index, node ->
                             val isRunningThis = currentVlessId == node.id
                             val wsSupported = VlessWsProxyEngine.isVlessWsTlsSupported(node)
                             val testRes = vlessNodeTestResults[node.id]
@@ -5546,7 +5581,7 @@ private fun M3uWebBrowserSnifferDialog(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                text = node.label.ifBlank { node.sni.ifBlank { node.host } },
+                                                text = "خادم توراي #${index + 1}",
                                                 fontFamily = TajawalFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 13.sp,
@@ -5555,21 +5590,13 @@ private fun M3uWebBrowserSnifferDialog(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
-                                                text = "${node.network.uppercase().ifBlank { "WS" }} • ${node.security.uppercase().ifBlank { "TLS" }} • ${node.host}:${node.port}",
+                                                text = "اتصال مشفّر",
+                                                fontFamily = TajawalFontFamily,
                                                 fontSize = 10.5.sp,
                                                 color = textSecondary,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            if (node.sni.isNotBlank()) {
-                                                Text(
-                                                    text = "SNI: ${node.sni}",
-                                                    fontSize = 10.sp,
-                                                    color = textSecondary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
                                         }
                                         if (isRunningThis) {
                                             Text(
@@ -5602,8 +5629,9 @@ private fun M3uWebBrowserSnifferDialog(
                                     ) {
                                         Button(
                                             onClick = { activateVlessNodeInBrowser(node) },
+                                            enabled = wsSupported,
                                             colors = ButtonDefaults.buttonColors(
-                                                containerColor = if (wsSupported) Color(0xFF06B6D4) else Color(0xFF7C3AED),
+                                                containerColor = Color(0xFF06B6D4),
                                                 contentColor = Color.White
                                             ),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -5612,7 +5640,7 @@ private fun M3uWebBrowserSnifferDialog(
                                             Text(
                                                 text = if (wsSupported) {
                                                     if (isRunningThis) "إعادة ربط" else "تشغيل"
-                                                } else "فتح بالتطبيق",
+                                                } else "غير متاح",
                                                 fontFamily = TajawalFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.5.sp
@@ -5630,22 +5658,10 @@ private fun M3uWebBrowserSnifferDialog(
                                                 }
                                             },
                                             enabled = !isTestingThis,
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier.height(34.dp)
                                         ) {
                                             Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp, maxLines = 1)
-                                        }
-                                        IconButton(
-                                            onClick = { VlessWsProxyEngine.copyVlessUri(context, node) },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(Icons.Default.ContentCopy, contentDescription = "نسخ الرابط", tint = textSecondary, modifier = Modifier.size(16.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { VlessWsProxyEngine.openInExternalV2RayApp(context, node) },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(Icons.Default.OpenInNew, contentDescription = "فتح في تطبيق توراي", tint = Color(0xFF06B6D4), modifier = Modifier.size(16.dp))
                                         }
                                     }
                                     if (wsSupported) {

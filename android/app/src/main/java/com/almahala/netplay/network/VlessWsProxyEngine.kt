@@ -370,9 +370,7 @@ object VlessWsProxyEngine {
      */
     fun probeVlessWsEndToEnd(cfg: CloudflareClient.RemoteBrowserProxyConfig): Triple<Boolean, Long, String> {
         if (!isVlessWsTlsSupported(cfg)) {
-            val net = cfg.network.uppercase().ifBlank { "UNKNOWN" }
-            val sec = cfg.security.uppercase().ifBlank { "UNKNOWN" }
-            return Triple(false, 0L, "الوضع المدمج يدعم VLESS+WS+TLS فقط (هذه العقدة: $net/$sec — استخدم زر تطبيق توراي الخارجي)")
+            return Triple(false, 0L, "هذا الخادم غير مدعوم في الوضع المدمج")
         }
         val startMs = System.currentTimeMillis()
         var tunnelSock: Socket? = null
@@ -398,16 +396,16 @@ object VlessWsProxyEngine {
             val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
             val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             if (code == 204 || (code != null && code in 200..399)) {
-                Triple(true, ms, "متصل عبر توراي ($ms ms)")
+                Triple(true, ms, "متصل ($ms ms)")
             } else {
-                Triple(false, ms, "رفض الخادم التمرير (${statusLine.take(40).ifBlank { "بدون رد" }})")
+                Triple(false, ms, "رفض الخادم التمرير")
             }
-        } catch (e: javax.net.ssl.SSLHandshakeException) {
-            Triple(false, System.currentTimeMillis() - startMs, "فشل التحقق من شهادة TLS/SNI")
-        } catch (e: java.net.SocketTimeoutException) {
-            Triple(false, System.currentTimeMillis() - startMs, "انتهت مهلة الاتصال بعقدة توراي")
-        } catch (e: Throwable) {
-            Triple(false, System.currentTimeMillis() - startMs, e.message?.take(65) ?: "تعذر الاتصال بعقدة توراي")
+        } catch (_: javax.net.ssl.SSLHandshakeException) {
+            Triple(false, System.currentTimeMillis() - startMs, "فشل التحقق من شهادة الاتصال المشفّر")
+        } catch (_: java.net.SocketTimeoutException) {
+            Triple(false, System.currentTimeMillis() - startMs, "انتهت مهلة الاتصال بالخادم")
+        } catch (_: Throwable) {
+            Triple(false, System.currentTimeMillis() - startMs, "تعذر الاتصال بالخادم")
         } finally {
             runCatching { targetTls?.close() }
             runCatching { tunnelSock?.close() }
@@ -423,9 +421,7 @@ object VlessWsProxyEngine {
         rawUrl: String
     ): Triple<Boolean, Long, String> {
         if (!isVlessWsTlsSupported(cfg)) {
-            val net = cfg.network.uppercase().ifBlank { "UNKNOWN" }
-            val sec = cfg.security.uppercase().ifBlank { "UNKNOWN" }
-            return Triple(false, 0L, "الوضع المدمج يدعم VLESS+WS+TLS فقط ($net/$sec)")
+            return Triple(false, 0L, "هذا الخادم غير مدعوم في الوضع المدمج")
         }
         val cleanUrl = rawUrl.trim().let {
             if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) it
@@ -485,16 +481,16 @@ object VlessWsProxyEngine {
             val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
             val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
             when {
-                code != null && code in 200..399 -> Triple(true, ms, "$host: HTTP $code ($ms ms)")
+                code != null && code in 200..399 -> Triple(true, ms, "$host: متاح (HTTP $code • $ms ms)")
                 code != null -> Triple(false, ms, "$host: رفض/خطأ HTTP $code ($ms ms)")
-                else -> Triple(false, ms, "$host: بدون رد صالح (${statusLine.take(36).ifBlank { "EOF" }})")
+                else -> Triple(false, ms, "$host: بدون رد صالح")
             }
         } catch (_: javax.net.ssl.SSLHandshakeException) {
             Triple(false, System.currentTimeMillis() - startMs, "$host: فشل مصافحة TLS")
         } catch (_: java.net.SocketTimeoutException) {
-            Triple(false, System.currentTimeMillis() - startMs, "$host: انتهت المهلة عبر توراي")
-        } catch (e: Throwable) {
-            Triple(false, System.currentTimeMillis() - startMs, "$host: ${e.message?.take(55) ?: "تعذر الوصول"}")
+            Triple(false, System.currentTimeMillis() - startMs, "$host: انتهت المهلة عبر الخادم")
+        } catch (_: Throwable) {
+            Triple(false, System.currentTimeMillis() - startMs, "$host: تعذر الوصول عبر الخادم")
         } finally {
             runCatching { targetTls?.close() }
             runCatching { tunnelSock?.close() }
@@ -600,7 +596,7 @@ object VlessWsProxyEngine {
                 val verifyHost = sniHost.ifBlank { serverHost }
                 if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(verifyHost, ssl.session)) {
                     runCatching { ssl.close() }
-                    throw javax.net.ssl.SSLHandshakeException("فشل مطابقة اسم المضيف TLS لـ $verifyHost")
+                    throw javax.net.ssl.SSLHandshakeException("فشل مطابقة شهادة TLS")
                 }
                 ssl
             } else {

@@ -82,9 +82,17 @@ object LocalVlessHttpProxy {
         stop()
 
         return try {
-            val ss = ServerSocket(0, 64, InetAddress.getLoopbackAddress())
+            // Strictly bind IPv4 loopback (127.0.0.1) so Chromium ProxyOverride never hits ECONNREFUSED
+            // on dual-stack Android kernels where InetAddress.getLoopbackAddress() resolves to IPv6 ::1.
+            val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val ss = ServerSocket()
             ss.reuseAddress = true
+            ss.bind(InetSocketAddress(ipv4Loopback, 0), 64)
             val port = ss.localPort
+            if (port !in 1..65535) {
+                runCatching { ss.close() }
+                return 0
+            }
             serverSocket = ss
             boundPort = port
             activeNodeId = cfg.id
@@ -98,6 +106,72 @@ object LocalVlessHttpProxy {
         } catch (_: Throwable) {
             stop()
             0
+        }
+    }
+
+    /**
+     * Verifies end-to-end that the local IPv4 loopback proxy at 127.0.0.1:<port> accepts TCP,
+     * responds HTTP 200 to CONNECT, and completes a TLS + HTTP/1.1 GET /generate_204 round-trip.
+     * Returns (ok, elapsedMs, safeGenericMessage) without exposing any server/node credentials.
+     */
+    fun selfTestLoopback(port: Int, timeoutMs: Int = 8_000): Triple<Boolean, Long, String> {
+        if (port !in 1..65535 || !isRunning()) {
+            return Triple(false, 0L, "الوسيط المحلي غير نشط")
+        }
+        val started = System.currentTimeMillis()
+        var localSock: Socket? = null
+        var tlsSock: javax.net.ssl.SSLSocket? = null
+        return try {
+            val ipv4Loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val s = Socket()
+            localSock = s
+            s.tcpNoDelay = true
+            s.soTimeout = timeoutMs
+            s.connect(InetSocketAddress(ipv4Loopback, port), 3_000)
+
+            val connectReq = "CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n"
+            s.getOutputStream().write(connectReq.toByteArray(Charsets.ISO_8859_1))
+            s.getOutputStream().flush()
+
+            val connectHeaders = readHttpHeaderBlock(s.getInputStream())
+                ?: return Triple(false, System.currentTimeMillis() - started, "لا توجد استجابة من الوسيط المحلي")
+            val firstLine = connectHeaders.headerText.lineSequence().firstOrNull()?.trim().orEmpty()
+            if (!firstLine.contains(" 200")) {
+                return Triple(false, System.currentTimeMillis() - started, "رفض الوسيط المحلي فتح النفق")
+            }
+
+            val sslFactory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val wrapped = sslFactory.createSocket(s, "www.google.com", 443, true) as javax.net.ssl.SSLSocket
+            tlsSock = wrapped
+            wrapped.soTimeout = timeoutMs
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                runCatching {
+                    val params = wrapped.sslParameters
+                    params.serverNames = listOf(javax.net.ssl.SNIHostName("www.google.com"))
+                    wrapped.sslParameters = params
+                }
+            }
+            wrapped.startHandshake()
+
+            val httpReq = "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+            wrapped.getOutputStream().write(httpReq.toByteArray(Charsets.ISO_8859_1))
+            wrapped.getOutputStream().flush()
+
+            val statusResp = readHttpHeaderBlock(wrapped.getInputStream())
+                ?: return Triple(false, System.currentTimeMillis() - started, "انقطع الاتصال بعد فتح النفق")
+            val statusLine = statusResp.headerText.lineSequence().firstOrNull()?.trim().orEmpty()
+            val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val ms = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            if (code == 204 || (code != null && code in 200..399)) {
+                Triple(true, ms, "متصل ($ms ms)")
+            } else {
+                Triple(false, ms, "فشل التحقق عبر الوسيط المحلي")
+            }
+        } catch (_: Throwable) {
+            Triple(false, (System.currentTimeMillis() - started).coerceAtLeast(1L), "تعذر الاتصال عبر الوسيط المحلي")
+        } finally {
+            runCatching { tlsSock?.close() }
+            runCatching { localSock?.close() }
         }
     }
 
@@ -176,7 +250,7 @@ object LocalVlessHttpProxy {
                 remote = tunnel
                 track(tunnel)
 
-                cOut.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Almahala-Vless/1.0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                cOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 cOut.flush()
 
                 // Longer streaming timeouts once tunnel is established
