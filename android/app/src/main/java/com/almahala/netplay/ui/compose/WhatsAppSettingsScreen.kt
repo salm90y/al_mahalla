@@ -61,6 +61,7 @@ import com.almahala.netplay.UserManager
 import com.almahala.netplay.network.AppInfoHelper
 import com.almahala.netplay.network.AppUpdateManager
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.GlobalV2RayManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -970,6 +971,40 @@ fun WhatsAppSettingsScreen(
                                     subtitle = if (twoStepPin.length >= 4) "مفعل (${twoStepPin.length} أرقام)" else "غير محدد بعد",
                                     icon = Icons.Default.Key,
                                     onClick = { showTwoStepDialog = true }
+                                )
+
+                                SettingsDividerLine()
+
+                                val isGlobalV2RayChecked = GlobalV2RayManager.isLocalGlobalEnabled || GlobalV2RayManager.isAdminGlobalForced
+                                val globalV2RaySubtitle = when {
+                                    GlobalV2RayManager.isStarting -> "جاري تشغيل الاتصال العام..."
+                                    GlobalV2RayManager.isAdminGlobalForced && !GlobalV2RayManager.isLocalGlobalEnabled -> "مفعّل تلقائياً لكامل التطبيق من الإدارة"
+                                    GlobalV2RayManager.isLocalGlobalEnabled && GlobalV2RayManager.isRunning -> "مفعّل — يمرّر كامل التطبيق عبر الاتصال المشفّر"
+                                    GlobalV2RayManager.isLocalGlobalEnabled -> "مفعّل — بانتظار جاهزية الاتصال"
+                                    else -> "تمرير كامل التطبيق عبر الاتصال المشفّر للشبكات المحلية (4G+)"
+                                }
+                                SettingsSwitchSubItem(
+                                    title = "تشغيل توراي لكامل التطبيق",
+                                    subtitle = globalV2RaySubtitle,
+                                    icon = Icons.Default.Bolt,
+                                    checked = isGlobalV2RayChecked,
+                                    onCheckedChange = { wantOn ->
+                                        if (!wantOn && GlobalV2RayManager.isAdminGlobalForced) {
+                                            Toast.makeText(
+                                                context,
+                                                "الوضع العام مُفعّل حالياً من الإدارة",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            return@SettingsSwitchSubItem
+                                        }
+                                        GlobalV2RayManager.setLocalGlobalEnabled(context, wantOn) { ok, msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            if (!ok && wantOn) {
+                                                // Keep toggle clear only if no server is available at all
+                                                GlobalV2RayManager.setLocalGlobalEnabled(context, false, null)
+                                            }
+                                        }
+                                    }
                                 )
                             }
                         }

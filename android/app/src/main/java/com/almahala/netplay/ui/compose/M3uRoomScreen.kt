@@ -95,10 +95,12 @@ import com.almahala.netplay.AppSettingsManager
 import com.almahala.netplay.UserManager
 import com.almahala.netplay.UserProfile
 import com.almahala.netplay.network.CloudflareClient
+import com.almahala.netplay.network.GlobalV2RayManager
 import com.almahala.netplay.network.LocalVlessHttpProxy
 import com.almahala.netplay.network.RealVoipEngine
 import com.almahala.netplay.network.VlessWsProxyEngine
 import com.almahala.netplay.network.ZegoCallManager
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1517,7 +1519,55 @@ fun M3uRoomScreen(
                         lastServerStreamUrl = newStream
                         if (!recentlySwitchedLocally && newStream != MediaStreamPlaybackHolder.currentStreamUrl) {
                             val title = updated.currentChannelTitle.ifBlank { parsedChannels.find { it.streamUrl == newStream }?.name ?: updated.title }
-                            MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, newStream, title, autoPlay = true)
+                            val meta = VlessWsProxyEngine.getStreamHeaders(newStream)
+                            val lowerUrl = newStream.lowercase()
+                            val needsVless = meta?.vlessNodeId?.isNotBlank() == true ||
+                                lowerUrl.contains("vodu.me") ||
+                                GlobalV2RayManager.isGlobalActive()
+                            val curActive = VlessWsProxyEngine.getActiveVlessNode()
+                            val derivedOrigin = meta?.origin?.ifBlank { VlessWsProxyEngine.resolveOriginFromUrl(newStream) }
+                                ?: VlessWsProxyEngine.resolveOriginFromUrl(newStream)
+                            val derivedRef = meta?.referer?.ifBlank { if (derivedOrigin.isNotBlank()) "$derivedOrigin/" else "" }
+                                ?: if (derivedOrigin.isNotBlank()) "$derivedOrigin/" else ""
+                            if (needsVless && (curActive == null || !VlessWsProxyEngine.isVlessWsTlsSupported(curActive))) {
+                                CloudflareClient.fetchVlessNodes(context) { ok, list, activeId, _ ->
+                                    val picked = if (ok) {
+                                        val wanted = meta?.vlessNodeId.orEmpty()
+                                        list.firstOrNull { wanted.isNotBlank() && it.id == wanted && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                            ?: list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                            ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                            ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    } else null
+                                    if (picked != null) {
+                                        VlessWsProxyEngine.setActiveVlessNode(picked)
+                                        GlobalV2RayManager.cacheNode(context, picked)
+                                    }
+                                    MediaStreamPlaybackHolder.selectAndLoadStream(
+                                        context = context,
+                                        roomId = zegoRoomId,
+                                        streamUrl = newStream,
+                                        title = title,
+                                        autoPlay = true,
+                                        forceReload = picked != null,
+                                        referer = derivedRef,
+                                        origin = derivedOrigin,
+                                        userAgent = meta?.userAgent.orEmpty(),
+                                        requiredVlessNodeId = picked?.id ?: meta?.vlessNodeId.orEmpty()
+                                    )
+                                }
+                            } else {
+                                MediaStreamPlaybackHolder.selectAndLoadStream(
+                                    context = context,
+                                    roomId = zegoRoomId,
+                                    streamUrl = newStream,
+                                    title = title,
+                                    autoPlay = true,
+                                    referer = derivedRef,
+                                    origin = derivedOrigin,
+                                    userAgent = meta?.userAgent.orEmpty(),
+                                    requiredVlessNodeId = meta?.vlessNodeId.orEmpty()
+                                )
+                            }
                         }
                     }
                 }
@@ -1645,21 +1695,27 @@ fun M3uRoomScreen(
                     val wantedVlessId = meta?.vlessNodeId.orEmpty()
                     val currentActiveVless = VlessWsProxyEngine.getActiveVlessNode()
                     val safeTitle = title.ifBlank { "بث M3U متزامن" }
-                    val needsAutoVless = wantedVlessId.isNotBlank() &&
-                        (currentActiveVless == null || !VlessWsProxyEngine.isVlessWsTlsSupported(currentActiveVless) || currentActiveVless.id != wantedVlessId)
+                    val lowerClean = cleanUrl.lowercase()
+                    val isLikelyProtected = wantedVlessId.isNotBlank() ||
+                        lowerClean.contains("vodu.me") ||
+                        meta?.referer?.lowercase()?.contains("vodu.me") == true ||
+                        GlobalV2RayManager.isGlobalActive()
+                    val derivedOrigin = meta?.origin?.ifBlank { VlessWsProxyEngine.resolveOriginFromUrl(cleanUrl) }
+                        ?: VlessWsProxyEngine.resolveOriginFromUrl(cleanUrl)
+                    val derivedRef = meta?.referer?.ifBlank { if (derivedOrigin.isNotBlank()) "$derivedOrigin/" else "" }
+                        ?: if (derivedOrigin.isNotBlank()) "$derivedOrigin/" else ""
+                    val needsAutoVless = isLikelyProtected &&
+                        (currentActiveVless == null ||
+                            !VlessWsProxyEngine.isVlessWsTlsSupported(currentActiveVless) ||
+                            (wantedVlessId.isNotBlank() && currentActiveVless.id != wantedVlessId))
                     if (needsAutoVless) {
-                        // Fetch VLESS credentials securely using the Guest's own Bearer token (zero secrets broadcast over WebSocket)
-                        CloudflareClient.fetchVlessNodes(context) { ok, list, activeId, _ ->
-                            val picked = if (ok) {
-                                list.firstOrNull { it.id == wantedVlessId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
-                                    ?: list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
-                                    ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
-                                    ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
-                            } else null
-                            if (picked != null) {
-                                VlessWsProxyEngine.setActiveVlessNode(picked)
-                                Toast.makeText(context, "تم ربط توراي تلقائياً لتشغيل بث المضيف", Toast.LENGTH_SHORT).show()
-                            }
+                        // Fetch VLESS credentials securely using the Guest's own Bearer token (no Moderator needed, zero secrets over WebSocket)
+                        val cachedNode = GlobalV2RayManager.getCachedActiveNode()
+                        if (cachedNode != null &&
+                            VlessWsProxyEngine.isVlessWsTlsSupported(cachedNode) &&
+                            (wantedVlessId.isBlank() || cachedNode.id == wantedVlessId)
+                        ) {
+                            VlessWsProxyEngine.setActiveVlessNode(cachedNode)
                             MediaStreamPlaybackHolder.selectAndLoadStream(
                                 context = context,
                                 roomId = zegoRoomId,
@@ -1667,12 +1723,39 @@ fun M3uRoomScreen(
                                 title = safeTitle,
                                 posterUrl = posterUrl,
                                 autoPlay = true,
-                                forceReload = picked != null,
-                                referer = meta?.referer.orEmpty(),
-                                origin = meta?.origin.orEmpty(),
+                                forceReload = true,
+                                referer = derivedRef,
+                                origin = derivedOrigin,
                                 userAgent = meta?.userAgent.orEmpty(),
-                                requiredVlessNodeId = picked?.id ?: wantedVlessId
+                                requiredVlessNodeId = cachedNode.id
                             )
+                        } else {
+                            CloudflareClient.fetchVlessNodes(context) { ok, list, activeId, _ ->
+                                val picked = if (ok) {
+                                    list.firstOrNull { wantedVlessId.isNotBlank() && it.id == wantedVlessId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                        ?: list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                        ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                        ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                } else null
+                                if (picked != null) {
+                                    VlessWsProxyEngine.setActiveVlessNode(picked)
+                                    GlobalV2RayManager.cacheNode(context, picked)
+                                    Toast.makeText(context, "تم ربط توراي تلقائياً لتشغيل البث", Toast.LENGTH_SHORT).show()
+                                }
+                                MediaStreamPlaybackHolder.selectAndLoadStream(
+                                    context = context,
+                                    roomId = zegoRoomId,
+                                    streamUrl = cleanUrl,
+                                    title = safeTitle,
+                                    posterUrl = posterUrl,
+                                    autoPlay = true,
+                                    forceReload = picked != null,
+                                    referer = derivedRef,
+                                    origin = derivedOrigin,
+                                    userAgent = meta?.userAgent.orEmpty(),
+                                    requiredVlessNodeId = picked?.id ?: wantedVlessId
+                                )
+                            }
                         }
                     } else {
                         MediaStreamPlaybackHolder.selectAndLoadStream(
@@ -1682,10 +1765,10 @@ fun M3uRoomScreen(
                             title = safeTitle,
                             posterUrl = posterUrl,
                             autoPlay = true,
-                            referer = meta?.referer.orEmpty(),
-                            origin = meta?.origin.orEmpty(),
+                            referer = derivedRef,
+                            origin = derivedOrigin,
                             userAgent = meta?.userAgent.orEmpty(),
-                            requiredVlessNodeId = wantedVlessId
+                            requiredVlessNodeId = wantedVlessId.ifBlank { currentActiveVless?.id.orEmpty() }
                         )
                     }
                 }
@@ -4645,7 +4728,9 @@ private fun M3uWebBrowserSnifferDialog(
     var customFullscreenView by remember { mutableStateOf<View?>(null) }
     var customFullscreenCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
     val prefs = remember { context.getSharedPreferences(M3U_PREFS_NAME, Context.MODE_PRIVATE) }
-    var isProxyEnabled by remember { mutableStateOf(prefs.getBoolean("m3u_browser_proxy_enabled", false)) }
+    var isProxyEnabled by remember {
+        mutableStateOf(GlobalV2RayManager.isGlobalActive() || prefs.getBoolean("m3u_browser_proxy_enabled", false))
+    }
     val proxyEnabledRef = remember { AtomicBoolean(isProxyEnabled) }
     LaunchedEffect(isProxyEnabled) {
         proxyEnabledRef.set(isProxyEnabled)
@@ -4690,6 +4775,7 @@ private fun M3uWebBrowserSnifferDialog(
     val tunnelFallbackNotified = remember { AtomicBoolean(false) }
     val vlessProxyOverrideActiveRef = remember { AtomicBoolean(false) }
     val isDisposedRef = remember { AtomicBoolean(false) }
+    val vlessStartJobRef = remember { AtomicReference<Job?>(null) }
     val vlessLoopbackSupported = remember {
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) }.getOrDefault(false)
     }
@@ -4702,95 +4788,54 @@ private fun M3uWebBrowserSnifferDialog(
             onApplied?.invoke(false)
             return
         }
+        vlessStartJobRef.getAndSet(null)?.cancel()
+        VlessWsProxyEngine.init(context)
         VlessWsProxyEngine.setActiveVlessNode(cfg)
-        if (!vlessLoopbackSupported) {
-            vlessProxyOverrideActiveRef.set(false)
+        GlobalV2RayManager.cacheNode(context, cfg)
+        if (isDisposedRef.get()) {
             onApplied?.invoke(false)
             return
         }
-        coroutineScope.launch(Dispatchers.IO) {
-            val port = LocalVlessHttpProxy.start(cfg)
-            val selfOk = if (port in 1..65535) {
-                LocalVlessHttpProxy.selfTestLoopback(port, timeoutMs = 8_000).first
-            } else {
-                false
-            }
-            if (!selfOk) {
-                runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
-                withContext(Dispatchers.Main) {
-                    if (isDisposedRef.get()) return@withContext
-                    val wasActive = vlessProxyOverrideActiveRef.getAndSet(false)
-                    var scheduledClear = false
-                    if (wasActive && vlessLoopbackSupported) {
-                        scheduledClear = runCatching {
-                            ProxyController.getInstance().clearProxyOverride(
-                                ContextCompat.getMainExecutor(context)
-                            ) {
-                                onApplied?.invoke(false)
-                            }
-                            true
-                        }.getOrDefault(false)
-                    }
-                    if (!scheduledClear) {
-                        onApplied?.invoke(false)
-                    }
-                }
-                return@launch
-            }
-            withContext(Dispatchers.Main) {
+        // Ultra-fast warm start (< 100ms): starts IPv4 loopback + ProxyController immediately
+        // without slow redundant blocking probes. Learned host strategies load from SharedPreferences.
+        val job = coroutineScope.launch(Dispatchers.Main) {
+            if (isDisposedRef.get()) return@launch
+            GlobalV2RayManager.startFast(
+                context = context,
+                cfg = cfg,
+                keepActiveForGlobal = GlobalV2RayManager.isGlobalActive()
+            ) { started ->
                 if (isDisposedRef.get()) {
-                    runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
-                    return@withContext
-                }
-                try {
-                    val workerHost = runCatching { Uri.parse(workerBaseUrl).host?.trim().orEmpty() }.getOrDefault("")
-                    val proxyBuilder = ProxyConfig.Builder()
-                        .addProxyRule("http://127.0.0.1:$port")
-                        .addBypassRule("127.0.0.1")
-                        .addBypassRule("localhost")
-                        .addBypassRule("<local>")
-                    if (workerHost.isNotBlank() && !workerHost.contains("/") && !workerHost.contains(":")) {
-                        proxyBuilder.addBypassRule(workerHost)
+                    if (!GlobalV2RayManager.isGlobalActive()) {
+                        GlobalV2RayManager.releaseAfterM3uExit(context)
                     }
-                    val proxyConfig = proxyBuilder.build()
-                    vlessProxyOverrideActiveRef.set(true)
-                    ProxyController.getInstance().setProxyOverride(
-                        proxyConfig,
-                        ContextCompat.getMainExecutor(context)
-                    ) {
-                        if (!isDisposedRef.get()) {
-                            onApplied?.invoke(true)
-                        }
-                    }
-                } catch (_: Throwable) {
-                    vlessProxyOverrideActiveRef.set(false)
-                    runCatching { LocalVlessHttpProxy.stop(clearActiveNode = false) }
-                    onApplied?.invoke(false)
+                    return@startFast
                 }
+                vlessProxyOverrideActiveRef.set(started && vlessLoopbackSupported)
+                onApplied?.invoke(started)
             }
         }
+        vlessStartJobRef.set(job)
     }
 
     fun clearWebViewVlessProxyOverride(
         stopLoopback: Boolean = true,
         clearActiveNode: Boolean = true,
+        forceStopEvenIfGlobal: Boolean = false,
         onCleared: (() -> Unit)? = null
     ) {
-        val wasActive = vlessProxyOverrideActiveRef.getAndSet(false)
+        vlessStartJobRef.getAndSet(null)?.cancel()
+        if (!forceStopEvenIfGlobal && GlobalV2RayManager.isGlobalActive()) {
+            // Keep Global V2Ray Mode alive seamlessly across the rest of the app
+            onCleared?.invoke()
+            return
+        }
+        vlessProxyOverrideActiveRef.set(false)
         if (stopLoopback) {
-            runCatching { LocalVlessHttpProxy.stop(clearActiveNode = clearActiveNode) }
+            GlobalV2RayManager.stopCompletely(context, clearActiveNode = clearActiveNode, onDone = onCleared)
+            return
         } else if (clearActiveNode) {
             VlessWsProxyEngine.setActiveVlessNode(null)
-        }
-        if (wasActive && vlessLoopbackSupported) {
-            try {
-                ProxyController.getInstance().clearProxyOverride(
-                    ContextCompat.getMainExecutor(context)
-                ) {
-                    onCleared?.invoke()
-                }
-                return
-            } catch (_: Throwable) {}
         }
         onCleared?.invoke()
     }
@@ -4817,15 +4862,33 @@ private fun M3uWebBrowserSnifferDialog(
     }
 
     LaunchedEffect(Unit) {
+        VlessWsProxyEngine.init(context)
+        // Instant warm restore from cached node if enabled (no waiting for network!)
+        val cachedNode = GlobalV2RayManager.getCachedActiveNode()
+        if ((isProxyEnabled || GlobalV2RayManager.isGlobalActive()) && cachedNode != null && VlessWsProxyEngine.isVlessWsTlsSupported(cachedNode)) {
+            activeAdminProxy = cachedNode
+            activeAdminProxyRef.set(cachedNode)
+            isProxyEnabled = true
+            proxyEnabledRef.set(true)
+            applyWebViewVlessProxyOverride(cachedNode) { ok ->
+                proxyVerifiedOk = ok
+            }
+        }
         loadAdminProxyFromServer { _, cfg ->
-            if (isProxyEnabled && cfg != null) {
+            if ((isProxyEnabled || GlobalV2RayManager.isGlobalActive()) && cfg != null) {
                 tunnelProxyFailureCount.set(0)
                 tunnelProxyTrippedUntilMs.set(0L)
                 tunnelFallbackNotified.set(false)
                 if (cfg.type == "vless" && VlessWsProxyEngine.isVlessWsTlsSupported(cfg)) {
-                    applyWebViewVlessProxyOverride(cfg) { usedNativeProxy ->
-                        proxyVerifiedOk = usedNativeProxy || VlessWsProxyEngine.getActiveVlessNode() != null
-                        webViewRef.get()?.reload()
+                    GlobalV2RayManager.cacheNode(context, cfg)
+                    val alreadySame = LocalVlessHttpProxy.isRunning() && LocalVlessHttpProxy.getActiveNodeId() == cfg.id
+                    if (!alreadySame) {
+                        applyWebViewVlessProxyOverride(cfg) { usedNativeProxy ->
+                            proxyVerifiedOk = usedNativeProxy || VlessWsProxyEngine.getActiveVlessNode() != null
+                            webViewRef.get()?.reload()
+                        }
+                    } else {
+                        proxyVerifiedOk = true
                     }
                 } else {
                     proxyVerifiedOk = true
@@ -4833,7 +4896,7 @@ private fun M3uWebBrowserSnifferDialog(
                         webViewRef.get()?.reload()
                     }
                 }
-            } else if (isProxyEnabled && cfg == null) {
+            } else if (isProxyEnabled && cfg == null && !GlobalV2RayManager.isGlobalActive()) {
                 proxyVerifiedOk = false
                 clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
             }
@@ -5413,29 +5476,20 @@ private fun M3uWebBrowserSnifferDialog(
         isProxyChecking = true
         proxyVerifiedOk = null
         showV2RaySheet = false
-        probeActiveProxyConnectivity(node) { ok, ms, detail, _ ->
+        // Instant fast start (< 100ms) using cached/learned per-host strategies — no slow blocking double-probe!
+        applyWebViewVlessProxyOverride(node) { usedNativeProxy ->
             isProxyChecking = false
-            if (ok) {
+            if (usedNativeProxy || LocalVlessHttpProxy.isRunning()) {
                 proxyVerifiedOk = true
-                vlessNodeTestResults = vlessNodeTestResults + (node.id to (true to "متصل ($ms ms)"))
-                applyWebViewVlessProxyOverride(node) { usedNativeProxy ->
-                    val modeTag = if (usedNativeProxy) "وضع كامل" else "وضع احتياطي"
-                    Toast.makeText(
-                        context,
-                        "تم تشغيل توراي ($modeTag) ($ms ms)",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    runCatching { webViewRef.get()?.clearCache(false) }
-                    webViewRef.get()?.reload()
-                }
-            } else {
-                proxyVerifiedOk = false
-                tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
-                vlessNodeTestResults = vlessNodeTestResults + (node.id to (false to detail))
-                clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true)
-                Toast.makeText(context, "تعذر الاتصال بخادم توراي: $detail", Toast.LENGTH_LONG).show()
+                vlessNodeTestResults = vlessNodeTestResults + (node.id to (true to "يعمل"))
+                Toast.makeText(context, "تم تشغيل توراي فوراً", Toast.LENGTH_SHORT).show()
                 runCatching { webViewRef.get()?.clearCache(false) }
                 webViewRef.get()?.reload()
+            } else {
+                proxyVerifiedOk = false
+                vlessNodeTestResults = vlessNodeTestResults + (node.id to (false to "تعذر تشغيل الوسيط المحلي"))
+                clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = false)
+                Toast.makeText(context, "تعذر تشغيل توراي حالياً", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -5499,9 +5553,9 @@ private fun M3uWebBrowserSnifferDialog(
     DisposableEffect(Unit) {
         onDispose {
             isDisposedRef.set(true)
-            // Clear WebView ProxyOverride so other WebViews (e.g., YouTube) never hit a closed port,
-            // while keeping VlessWsProxyEngine's active node ref alive for ExoPlayer in this M3U room.
-            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = false)
+            vlessStartJobRef.getAndSet(null)?.cancel()
+            // Instant return when Global V2Ray Mode is OFF; keep alive seamlessly when Global Mode is ON.
+            GlobalV2RayManager.releaseAfterM3uExit(context)
             try {
                 webViewRef.get()?.apply {
                     stopLoading()
@@ -5705,6 +5759,11 @@ private fun M3uWebBrowserSnifferDialog(
                 if (currentVlessId.isNotBlank()) {
                     TextButton(
                         onClick = {
+                            if (GlobalV2RayManager.isAdminGlobalForced) {
+                                showV2RaySheet = false
+                                Toast.makeText(context, "الوضع العام مُفعّل حالياً من الإدارة", Toast.LENGTH_SHORT).show()
+                                return@TextButton
+                            }
                             isProxyEnabled = false
                             isProxyChecking = false
                             proxyVerifiedOk = null
@@ -5712,8 +5771,11 @@ private fun M3uWebBrowserSnifferDialog(
                             tunnelProxyFailureCount.set(0)
                             tunnelProxyTrippedUntilMs.set(0L)
                             showV2RaySheet = false
+                            if (GlobalV2RayManager.isLocalGlobalEnabled) {
+                                GlobalV2RayManager.setLocalGlobalEnabled(context, false, null)
+                            }
                             Toast.makeText(context, "تم إيقاف نفق توراي", Toast.LENGTH_SHORT).show()
-                            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true) {
+                            clearWebViewVlessProxyOverride(stopLoopback = true, clearActiveNode = true, forceStopEvenIfGlobal = true) {
                                 runCatching { webViewRef.get()?.clearCache(false) }
                                 webViewRef.get()?.reload()
                             }

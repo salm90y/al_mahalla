@@ -2162,6 +2162,9 @@ object AdminApiClient {
         }
     }
 
+    @Volatile
+    var lastGlobalAppV2RayMode: Boolean = false
+
     fun fetchBrowserProxies(
         context: Context,
         callback: (Boolean, List<AdminBrowserProxyItem>, String?, String?) -> Unit
@@ -2175,6 +2178,7 @@ object AdminApiClient {
                 val json = JSONObject(raw)
                 val arr = json.optJSONArray("proxies") ?: JSONArray()
                 val activeId = json.optString("activeId", "")
+                lastGlobalAppV2RayMode = json.optBoolean("globalAppMode", false)
                 val list = mutableListOf<AdminBrowserProxyItem>()
                 for (i in 0 until arr.length()) {
                     arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
@@ -2182,6 +2186,36 @@ object AdminApiClient {
                 callback(true, list, activeId, null)
             } catch (e: Exception) {
                 callback(false, emptyList(), null, e.message ?: "تعذر تحليل قائمة البروكسي")
+            }
+        }
+    }
+
+    fun setGlobalAppV2RayMode(
+        context: Context,
+        enabled: Boolean,
+        callback: (Boolean, Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("globalAppMode", enabled)
+            put("enabled", enabled)
+        }
+        executeWithFallback(context, "/api/admin/proxies/global-mode", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, lastGlobalAppV2RayMode, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val json = JSONObject(raw)
+                val nextMode = json.optBoolean("globalAppMode", enabled)
+                lastGlobalAppV2RayMode = nextMode
+                val arr = json.optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, nextMode, list, null)
+            } catch (e: Exception) {
+                callback(false, lastGlobalAppV2RayMode, emptyList(), e.message ?: "تعذر تحديث الوضع العام")
             }
         }
     }

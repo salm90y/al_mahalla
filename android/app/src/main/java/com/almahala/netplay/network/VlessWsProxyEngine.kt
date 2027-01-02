@@ -63,10 +63,76 @@ object VlessWsProxyEngine {
 
     private val streamHeadersByUrl = ConcurrentHashMap<String, StreamRequestHeaders>()
     private val streamHeadersByHost = ConcurrentHashMap<String, StreamRequestHeaders>()
+    private const val HOST_MODES_PREF_NAME = "vless_host_modes_v1"
+    private const val KEY_SPLIT_HOSTS = "split_hosts_"
+    private const val KEY_DOH_IPS = "doh_ips_"
+
+    @Volatile
+    private var appContextRef: Context? = null
     private val hostPreferSplitHeader = ConcurrentHashMap<String, Boolean>()
     private val hostResolvedIpv4Override = ConcurrentHashMap<String, String>()
     @Volatile
     private var mediaProbeClientCache: Pair<String, OkHttpClient>? = null
+
+    private fun nodeModeKey(cfg: CloudflareClient.RemoteBrowserProxyConfig?): String {
+        if (cfg == null) return ""
+        val raw = "${cfg.id.trim()}|${cfg.host.trim().lowercase()}|${cfg.port}"
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            md.digest(raw.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
+        }.getOrDefault(raw.hashCode().toUInt().toString(16))
+    }
+
+    fun init(context: Context) {
+        appContextRef = context.applicationContext ?: context
+        loadLearnedHostModesForNode(activeVlessNodeRef.get())
+    }
+
+    private fun loadLearnedHostModesForNode(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
+        hostPreferSplitHeader.clear()
+        hostResolvedIpv4Override.clear()
+        val ctx = appContextRef ?: return
+        val nKey = nodeModeKey(cfg)
+        if (nKey.isBlank()) return
+        runCatching {
+            val sp = ctx.getSharedPreferences(HOST_MODES_PREF_NAME, Context.MODE_PRIVATE)
+            val splitCsv = sp.getString(KEY_SPLIT_HOSTS + nKey, "").orEmpty()
+            if (splitCsv.isNotBlank()) {
+                for (entry in splitCsv.split(",")) {
+                    val h = entry.trim().lowercase()
+                    if (h.isNotEmpty()) hostPreferSplitHeader[h] = true
+                }
+            }
+            val dohRaw = sp.getString(KEY_DOH_IPS + nKey, "").orEmpty()
+            if (dohRaw.isNotBlank()) {
+                for (entry in dohRaw.split(",")) {
+                    val idx = entry.indexOf('=')
+                    if (idx > 0 && idx < entry.length - 1) {
+                        val h = entry.substring(0, idx).trim().lowercase()
+                        val ip = entry.substring(idx + 1).trim()
+                        if (h.isNotEmpty() && ip.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+                            hostResolvedIpv4Override[h] = ip
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveLearnedHostModesForActiveNode() {
+        val ctx = appContextRef ?: return
+        val nKey = nodeModeKey(activeVlessNodeRef.get())
+        if (nKey.isBlank()) return
+        runCatching {
+            val splitCsv = hostPreferSplitHeader.keys.sorted().joinToString(",")
+            val dohCsv = hostResolvedIpv4Override.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }
+            ctx.getSharedPreferences(HOST_MODES_PREF_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SPLIT_HOSTS + nKey, splitCsv)
+                .putString(KEY_DOH_IPS + nKey, dohCsv)
+                .apply()
+        }
+    }
 
     private data class EffectiveVlessParams(
         val uuid: String,
@@ -194,9 +260,14 @@ object VlessWsProxyEngine {
     fun setActiveVlessNode(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
         val prev = activeVlessNodeRef.getAndSet(cfg)
         if (prev?.id != cfg?.id || prev?.host != cfg?.host || prev?.port != cfg?.port) {
-            hostPreferSplitHeader.clear()
-            hostResolvedIpv4Override.clear()
+            loadLearnedHostModesForNode(cfg)
         }
+    }
+
+    fun hasLearnedHostStrategy(host: String): Boolean {
+        val h = host.trim().lowercase()
+        if (h.isBlank()) return false
+        return hostPreferSplitHeader[h] == true || !hostResolvedIpv4Override[h].isNullOrBlank()
     }
 
     fun getActiveVlessNode(): CloudflareClient.RemoteBrowserProxyConfig? = activeVlessNodeRef.get()
@@ -738,6 +809,7 @@ object VlessWsProxyEngine {
             val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
             hostPreferSplitHeader.remove(hostLower)
             hostResolvedIpv4Override.remove(hostLower)
+            saveLearnedHostModesForActiveNode()
             return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms)")
         }
         if (r1.second.startsWith("HTTP ")) {
@@ -763,6 +835,7 @@ object VlessWsProxyEngine {
             val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
             hostPreferSplitHeader[hostLower] = true
             hostResolvedIpv4Override.remove(hostLower)
+            saveLearnedHostModesForActiveNode()
             return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms • نمط متوافق)")
         }
 
@@ -788,6 +861,7 @@ object VlessWsProxyEngine {
                 val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
                 hostPreferSplitHeader.remove(hostLower)
                 hostResolvedIpv4Override[hostLower] = dohIp
+                saveLearnedHostModesForActiveNode()
                 return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms • DoH)")
             }
         }

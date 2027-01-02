@@ -58,7 +58,7 @@ export class ChatRoomDO {
     updatedAt: number;
     playbackRate: number;
   } | null = null;
-  currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number } | null = null;
+  currentMovie: { streamUrl: string; title: string; posterUrl: string; isPlaying: boolean; positionSec: number; updatedAt: number; referer?: string; origin?: string; userAgent?: string; vlessNodeId?: string } | null = null;
   currentGame: {
     gameId: string;
     title: string;
@@ -381,6 +381,12 @@ export class ChatRoomDO {
             streamUrl: this.currentMovie.streamUrl,
             title: this.currentMovie.title,
             posterUrl: this.currentMovie.posterUrl,
+            ...(this.currentMovie.referer ? { referer: this.currentMovie.referer } : {}),
+            ...(this.currentMovie.origin ? { origin: this.currentMovie.origin } : {}),
+            ...(this.currentMovie.userAgent ? { userAgent: this.currentMovie.userAgent } : {}),
+            ...(this.currentMovie.vlessNodeId ? { vlessNodeId: this.currentMovie.vlessNodeId } : {}),
+            isPlaying: this.currentMovie.isPlaying,
+            positionSec: liveMoviePosSec,
             senderId: "server"
           }));
           server.send(JSON.stringify({
@@ -750,7 +756,11 @@ export class ChatRoomDO {
                   posterUrl: data.posterUrl || this.currentMovie?.posterUrl || "",
                   isPlaying: data.isPlaying !== undefined ? !!data.isPlaying : (isSameMovie ? this.currentMovie!.isPlaying : true),
                   positionSec: Number(preservedPos.toFixed(2)),
-                  updatedAt: nowMs
+                  updatedAt: nowMs,
+                  referer: typeof data.referer === "string" && data.referer.trim() ? data.referer.trim().slice(0, 512) : (isSameMovie ? this.currentMovie?.referer : undefined),
+                  origin: typeof data.origin === "string" && data.origin.trim() ? data.origin.trim().slice(0, 256) : (isSameMovie ? this.currentMovie?.origin : undefined),
+                  userAgent: typeof data.userAgent === "string" && data.userAgent.trim() ? data.userAgent.trim().slice(0, 512) : (isSameMovie ? this.currentMovie?.userAgent : undefined),
+                  vlessNodeId: typeof data.vlessNodeId === "string" && data.vlessNodeId.trim() ? data.vlessNodeId.trim().slice(0, 128) : (isSameMovie ? this.currentMovie?.vlessNodeId : undefined)
                 };
               } else if (data.type === "movie_playback_state") {
                 if (!this.currentMovie && data.streamUrl) {
@@ -20070,10 +20080,10 @@ export default {
         }
       };
 
-      const loadBrowserProxyStore = async (): Promise<{ proxies: StoredBrowserProxy[]; activeId: string }> => {
+      const loadBrowserProxyStore = async (): Promise<{ proxies: StoredBrowserProxy[]; activeId: string; globalAppMode: boolean }> => {
         try {
           const raw = await readAppConfigValue(BROWSER_PROXIES_KV_KEY);
-          if (!raw) return { proxies: [], activeId: "" };
+          if (!raw) return { proxies: [], activeId: "", globalAppMode: false };
           const parsed: any = JSON.parse(raw);
           const list: StoredBrowserProxy[] = Array.isArray(parsed?.proxies) ? parsed.proxies : [];
           const normalized = list.map((p) => ({
@@ -20084,16 +20094,18 @@ export default {
           if (activeId && !normalized.some((p) => p.id === activeId && p.isEnabled !== false)) {
             activeId = normalized.find((p) => p.isEnabled !== false)?.id || "";
           }
+          const globalAppMode = parsed?.globalAppMode === true;
           return {
             proxies: normalized.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId && p.isEnabled !== false) })),
-            activeId
+            activeId,
+            globalAppMode
           };
         } catch {
-          return { proxies: [], activeId: "" };
+          return { proxies: [], activeId: "", globalAppMode: false };
         }
       };
 
-      const saveBrowserProxyStore = async (proxies: StoredBrowserProxy[], activeId: string) => {
+      const saveBrowserProxyStore = async (proxies: StoredBrowserProxy[], activeId: string, globalAppMode?: boolean) => {
         const normalized = proxies.map((p) => {
           const isEnabled = p.isEnabled !== false;
           return {
@@ -20103,7 +20115,22 @@ export default {
           };
         });
         const effectiveActiveId = normalized.some((p) => p.id === activeId && p.isEnabled) ? activeId : "";
-        await writeAppConfigValue(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId: effectiveActiveId }));
+        let effectiveGlobalAppMode = false;
+        if (typeof globalAppMode === "boolean") {
+          effectiveGlobalAppMode = globalAppMode;
+        } else {
+          try {
+            const existingRaw = await readAppConfigValue(BROWSER_PROXIES_KV_KEY);
+            effectiveGlobalAppMode = existingRaw ? (JSON.parse(existingRaw)?.globalAppMode === true) : false;
+          } catch {
+            effectiveGlobalAppMode = false;
+          }
+        }
+        await writeAppConfigValue(BROWSER_PROXIES_KV_KEY, JSON.stringify({
+          proxies: normalized,
+          activeId: effectiveActiveId,
+          globalAppMode: effectiveGlobalAppMode
+        }));
         const activeProxy = normalized.find((p) => p.id === effectiveActiveId && p.isActive);
         if (activeProxy && activeProxy.type === "vps" && activeProxy.vpsUrl) {
           await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, activeProxy.vpsUrl);
@@ -20522,12 +20549,14 @@ export default {
             return json({
               configured: false,
               authRequired: true,
+              globalAppMode: store.globalAppMode === true,
               proxy: null
             });
           }
         }
         return json({
           configured: Boolean(activeProxy),
+          globalAppMode: store.globalAppMode === true,
           proxy: activeProxy
         });
       }
@@ -20540,6 +20569,7 @@ export default {
         return json({
           success: true,
           activeId: store.activeId,
+          globalAppMode: store.globalAppMode === true,
           nodes
         });
       }
@@ -20699,7 +20729,24 @@ export default {
         const adminCheck = await checkAdminAuthorized(auth);
         if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
         const store = await loadBrowserProxyStore();
-        return json({ success: true, proxies: store.proxies, activeId: store.activeId });
+        return json({ success: true, proxies: store.proxies, activeId: store.activeId, globalAppMode: store.globalAppMode === true });
+      }
+
+      if (url.pathname === "/api/admin/proxies/global-mode" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const enabled = bodyData?.globalAppMode === true || bodyData?.enabled === true;
+        const store = await loadBrowserProxyStore();
+        await saveBrowserProxyStore(store.proxies, store.activeId, enabled);
+        const updatedStore = await loadBrowserProxyStore();
+        return json({
+          success: true,
+          globalAppMode: updatedStore.globalAppMode === true,
+          proxies: updatedStore.proxies,
+          activeId: updatedStore.activeId
+        });
       }
 
       if (url.pathname === "/api/admin/proxies" && method === "POST") {

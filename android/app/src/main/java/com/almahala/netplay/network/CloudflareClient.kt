@@ -44,6 +44,14 @@ private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
 private val httpClient = OkHttpClient.Builder()
         .dispatcher(httpDispatcher)
         .connectionPool(sharedConnectionPool)
+        .proxySelector(GlobalV2RayManager.createGlobalProxySelector())
+        .addInterceptor { chain ->
+            val resp = chain.proceed(chain.request())
+            if (GlobalV2RayManager.isGlobalActive() && LocalVlessHttpProxy.isRunning()) {
+                GlobalV2RayManager.notifyProxyTrafficSucceeded()
+            }
+            resp
+        }
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(35, TimeUnit.SECONDS)
@@ -52,9 +60,19 @@ private val httpClient = OkHttpClient.Builder()
 private val mediaHttpClient = OkHttpClient.Builder()
         .dispatcher(httpDispatcher)
         .connectionPool(sharedConnectionPool)
+        .proxySelector(GlobalV2RayManager.createGlobalProxySelector())
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+private val directBootstrapClient = OkHttpClient.Builder()
+        .dispatcher(httpDispatcher)
+        .connectionPool(sharedConnectionPool)
+        .proxySelector(java.net.ProxySelector.getDefault())
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
     private val inFlightAvatarDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -5817,7 +5835,7 @@ override fun onResponse(call: Call, response: Response) {
         getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
             reqBuilder.header("Authorization", "Bearer $token")
         }
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+        directBootstrapClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(false, null) }
             }
@@ -5831,13 +5849,16 @@ override fun onResponse(call: Call, response: Response) {
                     }
                     try {
                         val json = JSONObject(raw)
+                        val globalAppMode = json.optBoolean("globalAppMode", false)
                         val configured = json.optBoolean("configured", false)
                         val pObj = json.optJSONObject("proxy")
                         if (!configured || pObj == null) {
+                            GlobalV2RayManager.updateAdminGlobalFlagFromServer(context, globalAppMode, null)
                             mainHandler.post { callback(true, null) }
                             return
                         }
                         val cfg = parseRemoteBrowserProxyConfig(pObj)
+                        GlobalV2RayManager.updateAdminGlobalFlagFromServer(context, globalAppMode, cfg.takeIf { it.type == "vless" })
                         mainHandler.post { callback(true, cfg) }
                     } catch (_: Exception) {
                         mainHandler.post { callback(false, null) }
@@ -5861,7 +5882,7 @@ override fun onResponse(call: Call, response: Response) {
             return
         }
         reqBuilder.header("Authorization", "Bearer $token")
-        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+        directBootstrapClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(false, emptyList(), "", e.message ?: "تعذر الاتصال بالخادم") }
             }
@@ -5877,11 +5898,16 @@ override fun onResponse(call: Call, response: Response) {
                     try {
                         val json = JSONObject(raw)
                         val activeId = json.optString("activeId", "")
+                        val globalAppMode = json.optBoolean("globalAppMode", false)
                         val arr = json.optJSONArray("nodes") ?: JSONArray()
                         val list = mutableListOf<RemoteBrowserProxyConfig>()
                         for (i in 0 until arr.length()) {
                             arr.optJSONObject(i)?.let { list.add(parseRemoteBrowserProxyConfig(it)) }
                         }
+                        val preferred = list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                            ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                            ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                        GlobalV2RayManager.updateAdminGlobalFlagFromServer(context, globalAppMode, preferred)
                         mainHandler.post { callback(true, list, activeId, null) }
                     } catch (e: Exception) {
                         mainHandler.post { callback(false, emptyList(), "", e.message ?: "تعذر تحليل قائمة توراي") }

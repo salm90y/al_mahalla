@@ -3155,11 +3155,14 @@ private fun AdminProxyManagerTab(
         }
     }
 
+    var globalAppV2RayMode by remember { mutableStateOf(AdminApiClient.lastGlobalAppV2RayMode) }
+
     fun reloadList() {
         isBusy = true
         AdminApiClient.fetchBrowserProxies(context) { ok, list, _, err ->
             isBusy = false
             if (ok) {
+                globalAppV2RayMode = AdminApiClient.lastGlobalAppV2RayMode
                 onProxiesChanged(list)
                 importPresetVlessIfNeeded(list)
             } else if (!err.isNullOrBlank()) {
@@ -3479,6 +3482,91 @@ private fun AdminProxyManagerTab(
                                 if (ok) {
                                     onProxiesChanged(list)
                                     Toast.makeText(context, if (wantOn) "تم تفعيل النفق للمتصفح" else "تم إيقاف النفق", Toast.LENGTH_SHORT).show()
+                                } else if (!err.isNullOrBlank()) {
+                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Global App-Wide V2Ray Mode Switch Card (for local Iraqi 4G+ networks)
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
+                border = BorderStroke(
+                    1.dp,
+                    if (globalAppV2RayMode) Color(0xFF10B981).copy(alpha = 0.75f) else border
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (globalAppV2RayMode) Color(0xFF10B981).copy(alpha = 0.16f)
+                                    else Color(0xFF64748B).copy(alpha = 0.12f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Public,
+                                contentDescription = null,
+                                tint = if (globalAppV2RayMode) Color(0xFF10B981) else textMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "تفعيل توراي لكامل التطبيق (لجميع المستخدمين)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = TajawalFontFamily,
+                                color = textPrimary
+                            )
+                            Text(
+                                text = if (globalAppV2RayMode) {
+                                    "مفعّل — يمرّر التطبيق الرئيسي بالكامل عبر الخادم النشط (يدعم شبكات 4G+)"
+                                } else {
+                                    "متوقف — يعمل فقط داخل غرفة M3U أو عند تفعيله من إعدادات المستخدم"
+                                },
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = if (globalAppV2RayMode) Color(0xFF10B981) else textMuted
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = globalAppV2RayMode,
+                        enabled = !isBusy,
+                        onCheckedChange = { wantGlobal ->
+                            isBusy = true
+                            AdminApiClient.setGlobalAppV2RayMode(context, wantGlobal) { ok, nextMode, list, err ->
+                                isBusy = false
+                                if (ok) {
+                                    globalAppV2RayMode = nextMode
+                                    if (list.isNotEmpty()) onProxiesChanged(list)
+                                    Toast.makeText(
+                                        context,
+                                        if (nextMode) "تم تفعيل توراي لكامل التطبيق لجميع المستخدمين" else "تم إيقاف الوضع العام للتطبيق",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 } else if (!err.isNullOrBlank()) {
                                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                                 }

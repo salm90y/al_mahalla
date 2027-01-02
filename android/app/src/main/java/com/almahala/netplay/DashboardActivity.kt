@@ -19,6 +19,7 @@ import com.almahala.netplay.network.AdminScreenCaptureManager
 import com.almahala.netplay.network.AppTaskMonitorService
 import com.almahala.netplay.network.BackgroundSyncScheduler
 import com.almahala.netplay.network.CallSignalingManager
+import com.almahala.netplay.network.GlobalV2RayManager
 import com.almahala.netplay.network.HeartbeatManager
 import com.almahala.netplay.network.MessageNotificationHelper
 import com.almahala.netplay.ui.compose.NetPlayTheme
@@ -70,6 +71,7 @@ class DashboardActivity : AppCompatActivity() {
         HeartbeatManager.setAppTaskAlive(this, true)
         AppTaskMonitorService.startIfForeground(this)
         BackgroundSyncScheduler.ensureScheduled(this)
+        GlobalV2RayManager.init(this)
 
         consumeNotificationIntent(intent)
 
