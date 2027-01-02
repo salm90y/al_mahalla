@@ -63,11 +63,140 @@ object VlessWsProxyEngine {
 
     private val streamHeadersByUrl = ConcurrentHashMap<String, StreamRequestHeaders>()
     private val streamHeadersByHost = ConcurrentHashMap<String, StreamRequestHeaders>()
+    private val hostPreferSplitHeader = ConcurrentHashMap<String, Boolean>()
+    private val hostResolvedIpv4Override = ConcurrentHashMap<String, String>()
     @Volatile
     private var mediaProbeClientCache: Pair<String, OkHttpClient>? = null
 
+    private data class EffectiveVlessParams(
+        val uuid: String,
+        val serverHost: String,
+        val serverPort: Int,
+        val useTls: Boolean,
+        val sniHost: String,
+        val wsHost: String,
+        val wsPath: String,
+        val alpnList: List<String>,
+        val earlyDataMaxLen: Int,
+        val allowInsecure: Boolean
+    )
+
+    private fun parseQueryParamsMap(rawQuery: String): Map<String, String> {
+        if (rawQuery.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split("&")) {
+            if (pair.isBlank()) continue
+            val eq = pair.indexOf('=')
+            val rawK = if (eq >= 0) pair.substring(0, eq) else pair
+            val rawV = if (eq >= 0) pair.substring(eq + 1) else ""
+            val k = runCatching { java.net.URLDecoder.decode(rawK, "UTF-8") }.getOrDefault(rawK).trim().lowercase()
+            val v = runCatching { java.net.URLDecoder.decode(rawV, "UTF-8") }.getOrDefault(rawV).trim()
+            if (k.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
+
+    private fun resolveEffectiveVlessParams(cfg: CloudflareClient.RemoteBrowserProxyConfig): EffectiveVlessParams {
+        val rawUri = cfg.rawUri.trim()
+        val uriParams = if (rawUri.startsWith("vless://", ignoreCase = true)) {
+            val noHash = rawUri.substringBefore('#')
+            val qIdx = noHash.indexOf('?')
+            if (qIdx >= 0) parseQueryParamsMap(noHash.substring(qIdx + 1)) else emptyMap()
+        } else {
+            emptyMap()
+        }
+
+        val cleanUuid = cfg.uuid.trim().lowercase()
+        val serverHost = cfg.host.trim()
+        val serverPort = cfg.port
+        val security = cfg.security.trim().ifBlank { uriParams["security"].orEmpty() }.lowercase().ifBlank { "tls" }
+
+        val rawSni = cfg.sni.ifBlank { uriParams["sni"].orEmpty() }.ifBlank { uriParams["peer"].orEmpty() }
+        val rawWsHost = cfg.wsHost.ifBlank { uriParams["host"].orEmpty() }
+        val sniHost = sanitizeHeaderValue(rawSni.ifBlank { rawWsHost.ifBlank { serverHost } }, 253)
+        val wsHost = sanitizeHeaderValue(rawWsHost.ifBlank { sniHost.ifBlank { serverHost } }, 253)
+
+        var pathStr = cfg.wsPath.ifBlank { uriParams["path"].orEmpty() }.ifBlank { "/" }
+        // Handle occasional double-encoded %2F paths
+        if (pathStr.contains("%2F", ignoreCase = true) || pathStr.contains("%2f", ignoreCase = true)) {
+            pathStr = runCatching { java.net.URLDecoder.decode(pathStr, "UTF-8") }.getOrDefault(pathStr)
+        }
+        pathStr = sanitizeHeaderValue(pathStr, 512).ifBlank { "/" }
+        if (!pathStr.startsWith("/")) pathStr = "/$pathStr"
+
+        // Extract WebSocket Early Data (?ed=2048) if embedded in wsPath or URI query
+        var earlyDataLen = uriParams["ed"]?.toIntOrNull() ?: 0
+        val pQIdx = pathStr.indexOf('?')
+        if (pQIdx >= 0) {
+            val basePath = pathStr.substring(0, pQIdx).ifBlank { "/" }
+            val pQuery = pathStr.substring(pQIdx + 1)
+            val kept = mutableListOf<String>()
+            for (part in pQuery.split("&")) {
+                if (part.isBlank()) continue
+                val eq = part.indexOf('=')
+                val pk = (if (eq >= 0) part.substring(0, eq) else part).trim().lowercase()
+                val pv = (if (eq >= 0) part.substring(eq + 1) else "").trim()
+                if (pk == "ed") {
+                    pv.toIntOrNull()?.let { earlyDataLen = it }
+                } else {
+                    kept.add(part)
+                }
+            }
+            pathStr = if (kept.isEmpty()) basePath else "$basePath?${kept.joinToString("&")}"
+        }
+        earlyDataLen = earlyDataLen.coerceIn(0, 4096)
+
+        val alpnRaw = sanitizeHeaderValue(cfg.alpn.ifBlank { uriParams["alpn"].orEmpty() }, 128)
+        val parsedAlpn = alpnRaw.split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        // For WebSocket+TLS (RFC 6455 HTTP/1.1 Upgrade), force http/1.1 when ALPN is not explicitly given
+        val alpnList = if (parsedAlpn.isNotEmpty()) parsedAlpn else if (security != "none") listOf("http/1.1") else emptyList()
+
+        val allowInsecureVal = uriParams["allowinsecure"].orEmpty().lowercase()
+        val allowInsecure = allowInsecureVal == "1" || allowInsecureVal == "true"
+
+        return EffectiveVlessParams(
+            uuid = cleanUuid,
+            serverHost = serverHost,
+            serverPort = serverPort,
+            useTls = (security != "none"),
+            sniHost = sniHost,
+            wsHost = wsHost,
+            wsPath = pathStr,
+            alpnList = alpnList,
+            earlyDataMaxLen = earlyDataLen,
+            allowInsecure = allowInsecure
+        )
+    }
+
+    private fun base64UrlNoPad(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+
+    private fun applyAlpn(ssl: SSLSocket, protocols: List<String>) {
+        if (protocols.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val params = ssl.sslParameters
+                params.applicationProtocols = protocols.toTypedArray()
+                ssl.sslParameters = params
+            }
+        }
+    }
+
+    private fun createPermissiveTrustManager(): javax.net.ssl.X509TrustManager =
+        object : javax.net.ssl.X509TrustManager {
+            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+        }
+
     fun setActiveVlessNode(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
-        activeVlessNodeRef.set(cfg)
+        val prev = activeVlessNodeRef.getAndSet(cfg)
+        if (prev?.id != cfg?.id || prev?.host != cfg?.host || prev?.port != cfg?.port) {
+            hostPreferSplitHeader.clear()
+            hostResolvedIpv4Override.clear()
+        }
     }
 
     fun getActiveVlessNode(): CloudflareClient.RemoteBrowserProxyConfig? = activeVlessNodeRef.get()
@@ -321,31 +450,24 @@ object VlessWsProxyEngine {
      * OkHttp-compatible SocketFactory creating real VLESS v0 over WebSocket+TLS tunnels.
      * Pair with synthetic pass-through DNS so target hostnames resolve remotely through VLESS.
      */
-    fun createVlessWsSocketFactory(cfg: CloudflareClient.RemoteBrowserProxyConfig): SocketFactory {
-        val cleanUuid = cfg.uuid.trim().lowercase()
-        val serverHost = cfg.host.trim()
-        val serverPort = cfg.port
-        val security = cfg.security.trim().lowercase().ifBlank { "tls" }
-        val sniHost = sanitizeHeaderValue(cfg.sni.ifBlank { cfg.wsHost.ifBlank { serverHost } }, 253)
-        val wsHost = sanitizeHeaderValue(cfg.wsHost.ifBlank { sniHost.ifBlank { serverHost } }, 253)
-        val rawPath = sanitizeHeaderValue(cfg.wsPath.ifBlank { "/" }, 512)
-        val wsPath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+    fun createVlessWsSocketFactory(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        forceCoalesceHeader: Boolean? = null,
+        useHostOverrides: Boolean = true
+    ): SocketFactory {
+        val eff = resolveEffectiveVlessParams(cfg)
 
         return object : SocketFactory() {
             override fun createSocket(): Socket = VlessWsTunnelSocket(
-                uuidStr = cleanUuid,
-                serverHost = serverHost,
-                serverPort = serverPort,
-                useTls = (security != "none"),
-                sniHost = sniHost,
-                wsHost = wsHost,
-                wsPath = wsPath
+                eff = eff,
+                forceCoalesceHeader = forceCoalesceHeader,
+                useHostOverrides = useHostOverrides
             )
 
             override fun createSocket(host: String?, port: Int): Socket {
                 val s = createSocket()
                 if (!host.isNullOrBlank()) {
-                    s.connect(InetSocketAddress.createUnresolved(host, port), 8000)
+                    s.connect(InetSocketAddress.createUnresolved(host, port), 10_000)
                 }
                 return s
             }
@@ -355,7 +477,7 @@ object VlessWsProxyEngine {
 
             override fun createSocket(host: InetAddress?, port: Int): Socket {
                 val s = createSocket()
-                if (host != null) s.connect(InetSocketAddress(host, port), 8000)
+                if (host != null) s.connect(InetSocketAddress(host, port), 10_000)
                 return s
             }
 
@@ -412,9 +534,167 @@ object VlessWsProxyEngine {
         }
     }
 
+    private fun runSingleTargetProbe(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        connectTargetHost: String,
+        tlsSniAndHttpHost: String,
+        hostHeader: String,
+        port: Int,
+        isHttps: Boolean,
+        path: String,
+        coalesceHeader: Boolean,
+        timeoutMs: Int
+    ): Pair<Boolean, String> {
+        val startMs = System.currentTimeMillis()
+        var tunnelSock: Socket? = null
+        var targetTls: SSLSocket? = null
+        var phase = "WS/VLESS"
+        return try {
+            val factory = createVlessWsSocketFactory(
+                cfg = cfg,
+                forceCoalesceHeader = coalesceHeader,
+                useHostOverrides = false
+            )
+            val s = factory.createSocket()
+            tunnelSock = s
+            s.soTimeout = timeoutMs
+            s.connect(InetSocketAddress.createUnresolved(connectTargetHost, port), timeoutMs)
+
+            val ioSock: Socket = if (isHttps) {
+                phase = "TLS"
+                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val wrapped = sslFactory.createSocket(s, tlsSniAndHttpHost, port, true) as SSLSocket
+                targetTls = wrapped
+                wrapped.soTimeout = timeoutMs
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching {
+                        val params = wrapped.sslParameters
+                        params.serverNames = listOf(SNIHostName(tlsSniAndHttpHost))
+                        wrapped.sslParameters = params
+                    }
+                }
+                applyAlpn(wrapped, listOf("http/1.1"))
+                wrapped.startHandshake()
+                wrapped
+            } else {
+                s
+            }
+
+            phase = "HTTP"
+            val req = buildString {
+                append("GET $path HTTP/1.1\r\n")
+                append("Host: $hostHeader\r\n")
+                append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36\r\n")
+                append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n")
+                append("Accept-Language: ar,en-US;q=0.9,en;q=0.8\r\n")
+                append("Upgrade-Insecure-Requests: 1\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            ioSock.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
+            ioSock.getOutputStream().flush()
+
+            val statusLine = readAsciiLine(ioSock.getInputStream(), 4096)
+            val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            when {
+                code != null && code in 200..399 -> true to "OK|$code|$ms"
+                code != null -> false to "HTTP $code ($ms ms)"
+                else -> false to "EOF|$phase"
+            }
+        } catch (_: javax.net.ssl.SSLHandshakeException) {
+            false to "TLS_ERR"
+        } catch (_: java.net.SocketTimeoutException) {
+            false to "TIMEOUT|$phase"
+        } catch (_: Throwable) {
+            false to "FAIL|$phase"
+        } finally {
+            runCatching { targetTls?.close() }
+            runCatching { tunnelSock?.close() }
+        }
+    }
+
+    /**
+     * Resolves an IPv4 A record via Cloudflare DoH strictly through the VLESS tunnel.
+     */
+    private fun resolveIpv4ViaDohThroughVless(
+        cfg: CloudflareClient.RemoteBrowserProxyConfig,
+        domain: String
+    ): String? {
+        var tunnelSock: Socket? = null
+        var targetTls: SSLSocket? = null
+        return try {
+            val factory = createVlessWsSocketFactory(
+                cfg = cfg,
+                forceCoalesceHeader = true,
+                useHostOverrides = false
+            )
+            val s = factory.createSocket()
+            tunnelSock = s
+            s.soTimeout = 7_000
+            s.connect(InetSocketAddress.createUnresolved("1.1.1.1", 443), 7_000)
+
+            val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val wrapped = sslFactory.createSocket(s, "cloudflare-dns.com", 443, true) as SSLSocket
+            targetTls = wrapped
+            wrapped.soTimeout = 7_000
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching {
+                    val params = wrapped.sslParameters
+                    params.serverNames = listOf(SNIHostName("cloudflare-dns.com"))
+                    wrapped.sslParameters = params
+                }
+            }
+            applyAlpn(wrapped, listOf("http/1.1"))
+            wrapped.startHandshake()
+
+            val encodedName = urlEnc(domain)
+            val req = "GET /dns-query?name=$encodedName&type=A HTTP/1.1\r\n" +
+                "Host: cloudflare-dns.com\r\n" +
+                "Accept: application/dns-json\r\n" +
+                "Connection: close\r\n\r\n"
+            wrapped.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
+            wrapped.getOutputStream().flush()
+
+            // Skip headers
+            val rawIn = wrapped.getInputStream()
+            while (true) {
+                val line = readAsciiLine(rawIn, 4096)
+                if (line.isEmpty()) break
+            }
+            val bodyBuf = ByteArrayOutputStream()
+            val tmp = ByteArray(1024)
+            while (bodyBuf.size() < 16 * 1024) {
+                val n = rawIn.read(tmp)
+                if (n <= 0) break
+                bodyBuf.write(tmp, 0, n)
+            }
+            val bodyStr = String(bodyBuf.toByteArray(), Charsets.UTF_8)
+            val jsonStart = bodyStr.indexOf('{')
+            val jsonEnd = bodyStr.lastIndexOf('}')
+            if (jsonStart < 0 || jsonEnd <= jsonStart) return null
+            val json = org.json.JSONObject(bodyStr.substring(jsonStart, jsonEnd + 1))
+            val ans = json.optJSONArray("Answer") ?: return null
+            for (i in 0 until ans.length()) {
+                val rec = ans.optJSONObject(i) ?: continue
+                if (rec.optInt("type", 0) == 1) {
+                    val ip = rec.optString("data", "").trim()
+                    if (Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(ip)) return ip
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { targetTls?.close() }
+            runCatching { tunnelSock?.close() }
+        }
+    }
+
     /**
      * Probes an arbitrary HTTP/HTTPS URL (e.g. https://movie.vodu.me/) directly through
-     * the VLESS v0 + WebSocket + TLS tunnel and reports the real HTTP status code and latency.
+     * the VLESS v0 + WebSocket + TLS tunnel using smart multi-strategy fallback
+     * (coalesced header -> split header -> DoH IPv4 inside tunnel -> HTTP port 80 diagnostic)
+     * and remembers the winning strategy for Chromium's loopback proxy.
      */
     fun probeUrlThroughVless(
         cfg: CloudflareClient.RemoteBrowserProxyConfig,
@@ -430,6 +710,7 @@ object VlessWsProxyEngine {
         val uri = runCatching { URI(cleanUrl) }.getOrNull()
             ?: return Triple(false, 0L, "الرابط غير صالح للفحص")
         val host = uri.host?.trim().orEmpty()
+        val hostLower = host.lowercase()
         if (host.isBlank()) return Triple(false, 0L, "تعذر تحديد اسم الموقع")
         val isHttps = uri.scheme.equals("https", ignoreCase = true)
         val port = if (uri.port in 1..65535) uri.port else if (isHttps) 443 else 80
@@ -438,63 +719,110 @@ object VlessWsProxyEngine {
         }
         val hostHeader = if ((isHttps && port == 443) || (!isHttps && port == 80)) host else "$host:$port"
 
-        val startMs = System.currentTimeMillis()
-        var tunnelSock: Socket? = null
-        var targetTls: SSLSocket? = null
-        return try {
-            val factory = createVlessWsSocketFactory(cfg)
-            val s = factory.createSocket()
-            tunnelSock = s
-            s.soTimeout = 10_000
-            s.connect(InetSocketAddress.createUnresolved(host, port), 10_000)
-
-            val ioSock: Socket = if (isHttps) {
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val wrapped = sslFactory.createSocket(s, host, port, true) as SSLSocket
-                targetTls = wrapped
-                wrapped.soTimeout = 10_000
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    runCatching {
-                        val params = wrapped.sslParameters
-                        params.serverNames = listOf(SNIHostName(host))
-                        wrapped.sslParameters = params
-                    }
-                }
-                wrapped.startHandshake()
-                wrapped
-            } else {
-                s
-            }
-
-            val req = buildString {
-                append("GET $path HTTP/1.1\r\n")
-                append("Host: $hostHeader\r\n")
-                append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36\r\n")
-                append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n")
-                append("Accept-Language: ar,en-US;q=0.9,en;q=0.8\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            ioSock.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
-            ioSock.getOutputStream().flush()
-
-            val statusLine = readAsciiLine(ioSock.getInputStream(), 4096)
-            val code = Regex("\\s(\\d{3})(?:\\s|$)").find(statusLine)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            val ms = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-            when {
-                code != null && code in 200..399 -> Triple(true, ms, "$host: متاح (HTTP $code • $ms ms)")
-                code != null -> Triple(false, ms, "$host: رفض/خطأ HTTP $code ($ms ms)")
-                else -> Triple(false, ms, "$host: بدون رد صالح")
-            }
-        } catch (_: javax.net.ssl.SSLHandshakeException) {
-            Triple(false, System.currentTimeMillis() - startMs, "$host: فشل مصافحة TLS")
-        } catch (_: java.net.SocketTimeoutException) {
-            Triple(false, System.currentTimeMillis() - startMs, "$host: انتهت المهلة عبر الخادم")
-        } catch (_: Throwable) {
-            Triple(false, System.currentTimeMillis() - startMs, "$host: تعذر الوصول عبر الخادم")
-        } finally {
-            runCatching { targetTls?.close() }
-            runCatching { tunnelSock?.close() }
+        val startAll = System.currentTimeMillis()
+        // 1. Primary: Xray-style coalesced VLESS header + first payload
+        val r1 = runSingleTargetProbe(
+            cfg = cfg,
+            connectTargetHost = host,
+            tlsSniAndHttpHost = host,
+            hostHeader = hostHeader,
+            port = port,
+            isHttps = isHttps,
+            path = path,
+            coalesceHeader = true,
+            timeoutMs = 15_000
+        )
+        if (r1.first) {
+            val parts = r1.second.split("|")
+            val code = parts.getOrNull(1) ?: "200"
+            val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
+            hostPreferSplitHeader.remove(hostLower)
+            hostResolvedIpv4Override.remove(hostLower)
+            return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms)")
         }
+        if (r1.second.startsWith("HTTP ")) {
+            val ms = (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
+            return Triple(false, ms, "$host: ${r1.second}")
+        }
+
+        // 2. Fallback: Split VLESS header frame (legacy server compatibility)
+        val r2 = runSingleTargetProbe(
+            cfg = cfg,
+            connectTargetHost = host,
+            tlsSniAndHttpHost = host,
+            hostHeader = hostHeader,
+            port = port,
+            isHttps = isHttps,
+            path = path,
+            coalesceHeader = false,
+            timeoutMs = 12_000
+        )
+        if (r2.first) {
+            val parts = r2.second.split("|")
+            val code = parts.getOrNull(1) ?: "200"
+            val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
+            hostPreferSplitHeader[hostLower] = true
+            hostResolvedIpv4Override.remove(hostLower)
+            return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms • نمط متوافق)")
+        }
+
+        // 3. Fallback: Resolve IPv4 via DoH inside VLESS tunnel (fixes broken/slow server DNS)
+        val dohIp = if (!host.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))) {
+            resolveIpv4ViaDohThroughVless(cfg, host)
+        } else null
+        if (!dohIp.isNullOrBlank()) {
+            val r3 = runSingleTargetProbe(
+                cfg = cfg,
+                connectTargetHost = dohIp,
+                tlsSniAndHttpHost = host,
+                hostHeader = hostHeader,
+                port = port,
+                isHttps = isHttps,
+                path = path,
+                coalesceHeader = true,
+                timeoutMs = 12_000
+            )
+            if (r3.first) {
+                val parts = r3.second.split("|")
+                val code = parts.getOrNull(1) ?: "200"
+                val ms = parts.getOrNull(2)?.toLongOrNull() ?: (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
+                hostPreferSplitHeader.remove(hostLower)
+                hostResolvedIpv4Override[hostLower] = dohIp
+                return Triple(true, ms, "$host: متاح (HTTP $code • $ms ms • DoH)")
+            }
+        }
+
+        // 4. Quick HTTP (port 80) diagnostic if HTTPS timed out
+        var http80Hint = ""
+        if (isHttps && port == 443) {
+            val r80 = runSingleTargetProbe(
+                cfg = cfg,
+                connectTargetHost = dohIp ?: host,
+                tlsSniAndHttpHost = host,
+                hostHeader = host,
+                port = 80,
+                isHttps = false,
+                path = path,
+                coalesceHeader = true,
+                timeoutMs = 8_000
+            )
+            if (r80.first || r80.second.startsWith("HTTP ")) {
+                http80Hint = " (منفذ 80 يرد!)"
+            }
+        }
+
+        val totalMs = (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
+        val detail = when {
+            r1.second == "TLS_ERR" -> "فشل مصافحة TLS مع الموقع"
+            r1.second == "TIMEOUT|WS/VLESS" -> "انتهت المهلة في فتح النفق للموقع"
+            r1.second == "TIMEOUT|TLS" -> "الموقع لم يرد على مصافحة TLS عبر هذا الخادم"
+            r1.second == "TIMEOUT|HTTP" -> "الموقع فتح النفق ولم يرد على HTTP"
+            r1.second == "EOF|TLS" -> "أُغلق الاتصال أثناء مصافحة TLS"
+            r1.second == "EOF|HTTP" -> "أُغلق الاتصال قبل رد الموقع"
+            dohIp == null -> "تعذر حل نطاق الموقع أو الوصول إليه عبر هذا الخادم"
+            else -> "تعذر الوصول إلى الموقع عبر هذا الخادم"
+        }
+        return Triple(false, totalMs, "$host: $detail$http80Hint")
     }
 
     private fun uuidToBytes(uuid: String): ByteArray {
@@ -527,13 +855,9 @@ object VlessWsProxyEngine {
         runCatching { URLEncoder.encode(v, "UTF-8") }.getOrDefault(v)
 
     private class VlessWsTunnelSocket(
-        private val uuidStr: String,
-        private val serverHost: String,
-        private val serverPort: Int,
-        private val useTls: Boolean,
-        private val sniHost: String,
-        private val wsHost: String,
-        private val wsPath: String
+        private val eff: EffectiveVlessParams,
+        private val forceCoalesceHeader: Boolean? = null,
+        private val useHostOverrides: Boolean = true
     ) : Socket() {
 
         @Volatile
@@ -561,42 +885,59 @@ object VlessWsProxyEngine {
         override fun connect(endpoint: SocketAddress, timeout: Int) {
             val targetAddr = endpoint as? InetSocketAddress
                 ?: throw IOException("عنوان الوجهة غير صالح")
-            val destHost = (targetAddr.hostString ?: targetAddr.hostName ?: "").trim()
+            val origHost = (targetAddr.hostString ?: targetAddr.hostName ?: "").trim()
             val destPort = targetAddr.port
-            if (destHost.isEmpty() || destPort !in 1..65535) {
+            if (origHost.isEmpty() || destPort !in 1..65535) {
                 throw IOException("بيانات الوجهة غير صالحة لنفق توراي")
             }
-            remoteHostName = destHost
+            val origHostLower = origHost.lowercase()
+            val destHost = if (useHostOverrides) {
+                hostResolvedIpv4Override[origHostLower] ?: origHost
+            } else {
+                origHost
+            }
+            val coalesceHeader = forceCoalesceHeader ?: !(useHostOverrides && hostPreferSplitHeader[origHostLower] == true)
+            remoteHostName = origHost
             remotePortNum = destPort
 
-            val connectMs = if (timeout > 0) timeout.coerceIn(2500, 15_000) else 10_000
+            val connectMs = if (timeout > 0) timeout.coerceIn(3000, 22_000) else 12_000
             val tcp = Socket()
             tcp.tcpNoDelay = tcpNoDelayFlag
             tcp.keepAlive = keepAliveFlag
-            tcp.connect(InetSocketAddress(serverHost, serverPort), connectMs)
+            tcp.connect(InetSocketAddress(eff.serverHost, eff.serverPort), connectMs)
             tcp.soTimeout = connectMs
 
-            val transport: Socket = if (useTls) {
-                val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                val ssl = sslFactory.createSocket(tcp, sniHost.ifBlank { serverHost }, serverPort, true) as SSLSocket
+            val transport: Socket = if (eff.useTls) {
+                val sslFactory: SSLSocketFactory = if (eff.allowInsecure) {
+                    val ctx = javax.net.ssl.SSLContext.getInstance("TLS")
+                    ctx.init(null, arrayOf<javax.net.ssl.TrustManager>(createPermissiveTrustManager()), random)
+                    ctx.socketFactory
+                } else {
+                    SSLSocketFactory.getDefault() as SSLSocketFactory
+                }
+                val sniTarget = eff.sniHost.ifBlank { eff.serverHost }
+                val ssl = sslFactory.createSocket(tcp, sniTarget, eff.serverPort, true) as SSLSocket
                 ssl.soTimeout = connectMs
-                if (sniHost.isNotBlank()) {
+                if (eff.sniHost.isNotBlank()) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         val params = ssl.sslParameters
-                        params.serverNames = listOf(SNIHostName(sniHost))
+                        params.serverNames = listOf(SNIHostName(eff.sniHost))
                         ssl.sslParameters = params
                     } else {
                         runCatching {
                             val m = ssl.javaClass.getMethod("setHostname", String::class.java)
-                            m.invoke(ssl, sniHost)
+                            m.invoke(ssl, eff.sniHost)
                         }
                     }
                 }
+                applyAlpn(ssl, eff.alpnList)
                 ssl.startHandshake()
-                val verifyHost = sniHost.ifBlank { serverHost }
-                if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(verifyHost, ssl.session)) {
-                    runCatching { ssl.close() }
-                    throw javax.net.ssl.SSLHandshakeException("فشل مطابقة شهادة TLS")
+                if (!eff.allowInsecure) {
+                    val verifyHost = eff.sniHost.ifBlank { eff.serverHost }
+                    if (!HttpsURLConnection.getDefaultHostnameVerifier().verify(verifyHost, ssl.session)) {
+                        runCatching { ssl.close() }
+                        throw javax.net.ssl.SSLHandshakeException("فشل مطابقة شهادة TLS")
+                    }
                 }
                 ssl
             } else {
@@ -608,24 +949,30 @@ object VlessWsProxyEngine {
                 val rawIn = transport.getInputStream()
                 val rawOut = transport.getOutputStream()
 
-                // 1. RFC 6455 WebSocket HTTP/1.1 Upgrade
+                val vlessHeader = buildVlessHeader(eff.uuid, destHost, destPort)
+                val useEarlyData = eff.earlyDataMaxLen > 0 && vlessHeader.size <= eff.earlyDataMaxLen
+
+                // 1. RFC 6455 WebSocket HTTP/1.1 Upgrade (with optional Xray ?ed= Early Data)
                 val keyBytes = ByteArray(16).also { random.nextBytes(it) }
                 val wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP)
                 val upgradeReq = buildString {
-                    append("GET $wsPath HTTP/1.1\r\n")
-                    append("Host: $wsHost\r\n")
+                    append("GET ${eff.wsPath} HTTP/1.1\r\n")
+                    append("Host: ${eff.wsHost}\r\n")
                     append("Upgrade: websocket\r\n")
                     append("Connection: Upgrade\r\n")
                     append("Sec-WebSocket-Key: $wsKey\r\n")
                     append("Sec-WebSocket-Version: 13\r\n")
-                    append("User-Agent: Mozilla/5.0\r\n\r\n")
+                    if (useEarlyData) {
+                        append("Sec-WebSocket-Protocol: ${base64UrlNoPad(vlessHeader)}\r\n")
+                    }
+                    append("User-Agent: Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36\r\n\r\n")
                 }
                 rawOut.write(upgradeReq.toByteArray(Charsets.ISO_8859_1))
                 rawOut.flush()
 
                 val statusLine = readAsciiLine(rawIn, 4096)
                 if (!statusLine.contains(" 101")) {
-                    throw IOException("فشل ترقية WebSocket (${statusLine.take(40).ifBlank { "بدون استجابة" }})")
+                    throw IOException("فشل ترقية WebSocket")
                 }
                 var acceptHeader = ""
                 while (true) {
@@ -644,14 +991,20 @@ object VlessWsProxyEngine {
                     throw IOException("استجابة مصافحة WebSocket غير مطابقة")
                 }
 
-                // 2. Build & send binary VLESS v0 header
-                val vlessHeader = buildVlessHeader(uuidStr, destHost, destPort)
-                synchronized(writeLock) {
-                    sendWsFrame(rawOut, 0x02, vlessHeader)
+                // 2. Xray-core parity: coalesce VLESS v0 header with the very first payload write
+                // (so server-side sniffing/routing sees [VLESS header + TLS ClientHello] together in one WS frame).
+                val pendingHeaderRef = AtomicReference<ByteArray?>(if (useEarlyData) null else vlessHeader)
+                if (!useEarlyData && !coalesceHeader) {
+                    val standalone = pendingHeaderRef.getAndSet(null)
+                    if (standalone != null) {
+                        synchronized(writeLock) {
+                            sendWsFrame(rawOut, 0x02, standalone)
+                        }
+                    }
                 }
 
-                wsOutput = WsBinaryOutputStream(rawOut, writeLock)
-                wsInput = WsVlessInputStream(rawIn, rawOut, writeLock)
+                wsOutput = WsBinaryOutputStream(rawOut, writeLock, pendingHeaderRef)
+                wsInput = WsVlessInputStream(rawIn, rawOut, writeLock, pendingHeaderRef)
 
                 // Clear short handshake timeout for streaming reads
                 val desiredSoTimeout = runCatching { super.getSoTimeout() }.getOrDefault(0)
@@ -841,7 +1194,8 @@ object VlessWsProxyEngine {
 
     private class WsBinaryOutputStream(
         private val rawOut: OutputStream,
-        private val writeLock: Any
+        private val writeLock: Any,
+        private val pendingHeaderRef: AtomicReference<ByteArray?>
     ) : OutputStream() {
         override fun write(b: Int) {
             write(byteArrayOf(b.toByte()), 0, 1)
@@ -851,6 +1205,18 @@ object VlessWsProxyEngine {
             if (len <= 0) return
             var pos = off
             var remaining = len
+            val hdr = pendingHeaderRef.getAndSet(null)
+            if (hdr != null) {
+                val firstChunk = remaining.coerceAtMost(32 * 1024)
+                val merged = ByteArray(hdr.size + firstChunk)
+                System.arraycopy(hdr, 0, merged, 0, hdr.size)
+                System.arraycopy(b, pos, merged, hdr.size, firstChunk)
+                synchronized(writeLock) {
+                    sendWsFrame(rawOut, 0x02, merged, 0, merged.size)
+                }
+                pos += firstChunk
+                remaining -= firstChunk
+            }
             while (remaining > 0) {
                 val chunk = remaining.coerceAtMost(32 * 1024)
                 synchronized(writeLock) {
@@ -862,14 +1228,21 @@ object VlessWsProxyEngine {
         }
 
         override fun flush() {
-            synchronized(writeLock) { rawOut.flush() }
+            val hdr = pendingHeaderRef.getAndSet(null)
+            synchronized(writeLock) {
+                if (hdr != null) {
+                    sendWsFrame(rawOut, 0x02, hdr, 0, hdr.size)
+                }
+                rawOut.flush()
+            }
         }
     }
 
     private class WsVlessInputStream(
         rawIn: InputStream,
         private val rawOut: OutputStream,
-        private val writeLock: Any
+        private val writeLock: Any,
+        private val pendingHeaderRef: AtomicReference<ByteArray?>
     ) : FilterInputStream(rawIn) {
         private val dataIn = DataInputStream(rawIn)
         private var currentFrame = ByteArray(0)
@@ -878,6 +1251,13 @@ object VlessWsProxyEngine {
         private var eofReached = false
 
         private fun readNextPayload(): Boolean {
+            // Safety: if a caller ever reads before writing, flush pending VLESS header first
+            val hdr = pendingHeaderRef.getAndSet(null)
+            if (hdr != null) {
+                synchronized(writeLock) {
+                    sendWsFrame(rawOut, 0x02, hdr, 0, hdr.size)
+                }
+            }
             while (!eofReached) {
                 val b0 = try {
                     dataIn.readUnsignedByte()

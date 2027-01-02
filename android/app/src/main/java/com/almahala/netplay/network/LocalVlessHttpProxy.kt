@@ -219,7 +219,7 @@ object LocalVlessHttpProxy {
         var remote: Socket? = null
         try {
             client.tcpNoDelay = true
-            client.soTimeout = 15_000
+            client.soTimeout = 25_000
 
             val cIn = client.getInputStream()
             val cOut = client.getOutputStream()
@@ -305,7 +305,9 @@ object LocalVlessHttpProxy {
             }
         } catch (_: SocketTimeoutException) {
             runCatching {
-                sendSimpleError(client.getOutputStream(), 504, "Gateway Timeout")
+                if (remote == null) {
+                    sendSimpleError(client.getOutputStream(), 504, "Gateway Timeout")
+                }
             }
         } catch (_: Throwable) {
             runCatching {
@@ -320,10 +322,20 @@ object LocalVlessHttpProxy {
     }
 
     private fun openTunnel(factory: SocketFactory, host: String, port: Int): Socket {
-        val sock = factory.createSocket()
-        sock.soTimeout = 15_000
-        sock.connect(InetSocketAddress.createUnresolved(host, port), 12_000)
-        return sock
+        var lastErr: Throwable? = null
+        for (attempt in 0..1) {
+            val sock = factory.createSocket()
+            try {
+                sock.soTimeout = 25_000
+                sock.connect(InetSocketAddress.createUnresolved(host, port), 20_000)
+                return sock
+            } catch (e: Throwable) {
+                lastErr = e
+                runCatching { sock.close() }
+                if (!running.get() || attempt == 1) break
+            }
+        }
+        throw lastErr ?: IOException("تعذر فتح النفق")
     }
 
     private fun relayBidirectional(client: Socket, remote: Socket) {
