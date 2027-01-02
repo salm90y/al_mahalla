@@ -503,6 +503,7 @@ class MoviesSyncWebSocket(
     private val onVideoAudioShareStateReceived: ((isShared: Boolean, senderId: String) -> Unit)? = null,
     private val onMemberAvatarHelloReceived: ((userId: String, avatarUrl: String) -> Unit)? = null,
     private val onMemberPermissionHelloReceived: ((userId: String, canChangeVideo: Boolean) -> Unit)? = null,
+    private val onMovieStreamMetaReceived: ((streamUrl: String, referer: String, origin: String, userAgent: String, vlessNodeId: String) -> Unit)? = null,
     private val onNetplayGameReceived: ((
         gameId: String,
         title: String,
@@ -699,11 +700,18 @@ class MoviesSyncWebSocket(
                             val stream = obj.optString("streamUrl")
                             val title = obj.optString("title")
                             val poster = obj.optString("posterUrl")
+                            val referer = obj.optString("referer", "")
+                            val origin = obj.optString("origin", "")
+                            val userAgent = obj.optString("userAgent", "")
+                            val vlessNodeId = obj.optString("vlessNodeId", "")
                             val hasPos = obj.has("positionSec")
                             val pos = obj.optDouble("positionSec", 0.0).toFloat()
                             val playing = obj.optBoolean("isPlaying", true)
                             if (stream.isNotEmpty()) {
                                 mainHandler.post {
+                                    if (referer.isNotBlank() || origin.isNotBlank() || userAgent.isNotBlank() || vlessNodeId.isNotBlank()) {
+                                        onMovieStreamMetaReceived?.invoke(stream, referer, origin, userAgent, vlessNodeId)
+                                    }
                                     onMovieChangeReceived(stream, title, poster)
                                     if (hasPos && pos > 0f) {
                                         onPlaybackStateReceived(playing, pos)
@@ -1023,7 +1031,17 @@ class MoviesSyncWebSocket(
         safeSend(payload)
     }
 
-    fun broadcastMovieChange(streamUrl: String, title: String, posterUrl: String, positionSec: Float = 0f, isPlaying: Boolean = true) {
+    fun broadcastMovieChange(
+        streamUrl: String,
+        title: String,
+        posterUrl: String,
+        positionSec: Float = 0f,
+        isPlaying: Boolean = true,
+        referer: String = "",
+        origin: String = "",
+        userAgent: String = "",
+        vlessNodeId: String = ""
+    ) {
         if (isStealthMode) return
         val payload = JSONObject().apply {
             put("type", "movie_change")
@@ -1034,6 +1052,10 @@ class MoviesSyncWebSocket(
                 put("positionSec", positionSec.toDouble())
                 put("isPlaying", isPlaying)
             }
+            if (referer.isNotBlank()) put("referer", referer)
+            if (origin.isNotBlank()) put("origin", origin)
+            if (userAgent.isNotBlank()) put("userAgent", userAgent)
+            if (vlessNodeId.isNotBlank()) put("vlessNodeId", vlessNodeId)
         }
         safeSend(payload)
     }

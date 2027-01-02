@@ -172,28 +172,30 @@ object LocalVlessHttpProxy {
                     sendSimpleError(cOut, 400, "Bad Gateway Target")
                     return
                 }
-                remote = openTunnel(factory, destHost, destPort)
-                track(remote)
+                val tunnel = openTunnel(factory, destHost, destPort)
+                remote = tunnel
+                track(tunnel)
 
                 cOut.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: Almahala-Vless/1.0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                 cOut.flush()
 
                 // Longer streaming timeouts once tunnel is established
                 client.soTimeout = 90_000
-                runCatching { remote.soTimeout = 90_000 }
+                runCatching { tunnel.soTimeout = 90_000 }
 
                 if (headerResult.extraBytes.isNotEmpty()) {
-                    remote.getOutputStream().write(headerResult.extraBytes)
-                    remote.getOutputStream().flush()
+                    tunnel.getOutputStream().write(headerResult.extraBytes)
+                    tunnel.getOutputStream().flush()
                 }
-                relayBidirectional(client, remote)
+                relayBidirectional(client, tunnel)
             } else {
                 val parsed = parseAbsoluteHttpRequest(target, headerLines.drop(1)) ?: run {
                     sendSimpleError(cOut, 400, "Unsupported Request")
                     return
                 }
-                remote = openTunnel(factory, parsed.host, parsed.port)
-                track(remote)
+                val tunnel = openTunnel(factory, parsed.host, parsed.port)
+                remote = tunnel
+                track(tunnel)
 
                 val rebuilt = buildString {
                     append("$method ${parsed.originPath} $version\r\n")
@@ -216,7 +218,7 @@ object LocalVlessHttpProxy {
                     append("Connection: close\r\n\r\n")
                 }
 
-                val rOut = remote.getOutputStream()
+                val rOut = tunnel.getOutputStream()
                 rOut.write(rebuilt.toByteArray(Charsets.ISO_8859_1))
                 if (headerResult.extraBytes.isNotEmpty()) {
                     rOut.write(headerResult.extraBytes)
@@ -224,8 +226,8 @@ object LocalVlessHttpProxy {
                 rOut.flush()
 
                 client.soTimeout = 90_000
-                runCatching { remote.soTimeout = 90_000 }
-                relayBidirectional(client, remote)
+                runCatching { tunnel.soTimeout = 90_000 }
+                relayBidirectional(client, tunnel)
             }
         } catch (_: SocketTimeoutException) {
             runCatching {

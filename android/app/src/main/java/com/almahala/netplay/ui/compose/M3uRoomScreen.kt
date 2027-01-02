@@ -1622,12 +1622,72 @@ fun M3uRoomScreen(
             context = context,
             roomId = zegoRoomId,
             isStealthMode = isStealthMode,
+            onMovieStreamMetaReceived = { streamUrl, referer, origin, userAgent, vlessNodeId ->
+                val cleanUrl = streamUrl.trim()
+                if (cleanUrl.isNotBlank()) {
+                    VlessWsProxyEngine.setStreamHeaders(
+                        cleanUrl,
+                        VlessWsProxyEngine.StreamRequestHeaders(
+                            referer = referer,
+                            origin = origin,
+                            userAgent = userAgent,
+                            vlessNodeId = vlessNodeId
+                        )
+                    )
+                }
+            },
             onMovieChangeReceived = { streamUrl, title, posterUrl ->
                 val cleanUrl = streamUrl.trim()
                 if (cleanUrl.isNotBlank()) {
                     lastLocalChannelSwitchAt = System.currentTimeMillis()
                     lastServerStreamUrl = cleanUrl
-                    MediaStreamPlaybackHolder.selectAndLoadStream(context, zegoRoomId, cleanUrl, title.ifBlank { "بث M3U متزامن" }, posterUrl, autoPlay = true)
+                    val meta = VlessWsProxyEngine.getStreamHeaders(cleanUrl)
+                    val wantedVlessId = meta?.vlessNodeId.orEmpty()
+                    val currentActiveVless = VlessWsProxyEngine.getActiveVlessNode()
+                    val safeTitle = title.ifBlank { "بث M3U متزامن" }
+                    val needsAutoVless = wantedVlessId.isNotBlank() &&
+                        (currentActiveVless == null || !VlessWsProxyEngine.isVlessWsTlsSupported(currentActiveVless) || currentActiveVless.id != wantedVlessId)
+                    if (needsAutoVless) {
+                        // Fetch VLESS credentials securely using the Guest's own Bearer token (zero secrets broadcast over WebSocket)
+                        CloudflareClient.fetchVlessNodes(context) { ok, list, activeId, _ ->
+                            val picked = if (ok) {
+                                list.firstOrNull { it.id == wantedVlessId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                            } else null
+                            if (picked != null) {
+                                VlessWsProxyEngine.setActiveVlessNode(picked)
+                                Toast.makeText(context, "تم ربط توراي تلقائياً لتشغيل بث المضيف", Toast.LENGTH_SHORT).show()
+                            }
+                            MediaStreamPlaybackHolder.selectAndLoadStream(
+                                context = context,
+                                roomId = zegoRoomId,
+                                streamUrl = cleanUrl,
+                                title = safeTitle,
+                                posterUrl = posterUrl,
+                                autoPlay = true,
+                                forceReload = picked != null,
+                                referer = meta?.referer.orEmpty(),
+                                origin = meta?.origin.orEmpty(),
+                                userAgent = meta?.userAgent.orEmpty(),
+                                requiredVlessNodeId = picked?.id ?: wantedVlessId
+                            )
+                        }
+                    } else {
+                        MediaStreamPlaybackHolder.selectAndLoadStream(
+                            context = context,
+                            roomId = zegoRoomId,
+                            streamUrl = cleanUrl,
+                            title = safeTitle,
+                            posterUrl = posterUrl,
+                            autoPlay = true,
+                            referer = meta?.referer.orEmpty(),
+                            origin = meta?.origin.orEmpty(),
+                            userAgent = meta?.userAgent.orEmpty(),
+                            requiredVlessNodeId = wantedVlessId
+                        )
+                    }
                 }
             },
             onPlaybackStateReceived = { playState, pos ->
@@ -1663,8 +1723,22 @@ fun M3uRoomScreen(
                     if (isHost) {
                         client.broadcastCameraLayout(cameraLayoutMode.name, cameraBoxSize.name, cameraBoxShape.name)
                         client.broadcastVideoAudioShareState(MediaStreamPlaybackHolder.shareVideoAudioEnabled)
-                        if (MediaStreamPlaybackHolder.currentStreamUrl.isNotBlank()) {
-                            client.broadcastMovieChange(MediaStreamPlaybackHolder.currentStreamUrl, MediaStreamPlaybackHolder.currentMediaTitle, MediaStreamPlaybackHolder.currentPosterUrl, MediaStreamPlaybackHolder.currentPositionSec, MediaStreamPlaybackHolder.isPlaying)
+                        val curUrl = MediaStreamPlaybackHolder.currentStreamUrl
+                        if (curUrl.isNotBlank()) {
+                            val meta = VlessWsProxyEngine.getStreamHeaders(curUrl)
+                            val activeVlessId = VlessWsProxyEngine.getActiveVlessNode()?.id.orEmpty()
+                                .ifBlank { meta?.vlessNodeId.orEmpty() }
+                            client.broadcastMovieChange(
+                                streamUrl = curUrl,
+                                title = MediaStreamPlaybackHolder.currentMediaTitle,
+                                posterUrl = MediaStreamPlaybackHolder.currentPosterUrl,
+                                positionSec = MediaStreamPlaybackHolder.currentPositionSec,
+                                isPlaying = MediaStreamPlaybackHolder.isPlaying,
+                                referer = meta?.referer.orEmpty(),
+                                origin = meta?.origin.orEmpty(),
+                                userAgent = meta?.userAgent.orEmpty(),
+                                vlessNodeId = activeVlessId
+                            )
                         }
                     }
                 }
@@ -1842,6 +1916,20 @@ fun M3uRoomScreen(
         }
         lastLocalChannelSwitchAt = System.currentTimeMillis()
         lastServerStreamUrl = cleanUrl
+        val effReferer = item.referer.ifBlank { VlessWsProxyEngine.resolveOriginFromUrl(cleanUrl).let { if (it.isNotBlank()) "$it/" else "" } }
+        val effOrigin = item.origin.ifBlank { VlessWsProxyEngine.resolveOriginFromUrl(effReferer) }
+        val effUa = item.userAgent.ifBlank { M3U_SNIFFER_USER_AGENT }
+        val effVlessNodeId = item.requiredVlessNodeId.ifBlank { VlessWsProxyEngine.getActiveVlessNode()?.id.orEmpty() }
+        VlessWsProxyEngine.setStreamHeaders(
+            cleanUrl,
+            VlessWsProxyEngine.StreamRequestHeaders(
+                referer = effReferer,
+                origin = effOrigin,
+                userAgent = effUa,
+                cookie = item.localCookie,
+                vlessNodeId = effVlessNodeId
+            )
+        )
         MediaStreamPlaybackHolder.selectAndLoadStream(
             context = context,
             roomId = zegoRoomId,
@@ -1849,11 +1937,25 @@ fun M3uRoomScreen(
             title = streamTitle,
             autoPlay = true,
             forceReload = true,
-            liveHint = if (item.isLive) true else if (item.durationSec != null && item.durationSec > 0L) false else null
+            liveHint = if (item.isLive) true else if (item.durationSec != null && item.durationSec > 0L) false else null,
+            referer = effReferer,
+            origin = effOrigin,
+            userAgent = effUa,
+            localCookie = item.localCookie,
+            requiredVlessNodeId = effVlessNodeId
         )
         if (hasPlaybackPermission) {
             CloudflareClient.updateM3uRoomStream(context, zegoRoomId, cleanUrl, streamTitle)
-            syncSocket.broadcastMovieChange(cleanUrl, streamTitle, "")
+            // Only share non-secret headers & vlessNodeId (never Cookie or UUID!)
+            syncSocket.broadcastMovieChange(
+                streamUrl = cleanUrl,
+                title = streamTitle,
+                posterUrl = "",
+                referer = effReferer,
+                origin = effOrigin,
+                userAgent = effUa,
+                vlessNodeId = effVlessNodeId
+            )
         }
         activeSubTab = M3uRoomSubTab.PLAYER
         showGoogleWebBrowser = false
@@ -3506,7 +3608,12 @@ private data class M3uCapturedStreamItem(
     val hasAudio: Boolean? = null,
     val hasVideo: Boolean? = null,
     val probeCompleted: Boolean = false,
-    val capturedAt: Long = System.currentTimeMillis()
+    val capturedAt: Long = System.currentTimeMillis(),
+    val referer: String = "",
+    val origin: String = "",
+    val userAgent: String = "",
+    val localCookie: String = "",
+    val requiredVlessNodeId: String = ""
 )
 
 private val m3uProbeHttpClient: OkHttpClient by lazy {
@@ -3683,7 +3790,8 @@ private suspend fun probeCapturedStreamMetadata(
                     val reqBuilder = Request.Builder().url(u).header("User-Agent", M3U_SNIFFER_USER_AGENT)
                     if (pageReferer.isNotBlank()) reqBuilder.header("Referer", pageReferer)
                     if (cookieHeader.isNotBlank()) reqBuilder.header("Cookie", cookieHeader)
-                    return m3uProbeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val probeClient = VlessWsProxyEngine.getActiveVlessProbeClient() ?: m3uProbeHttpClient
+                    return probeClient.newCall(reqBuilder.build()).execute().use { resp ->
                         if (!resp.isSuccessful) "" else (resp.body?.string()?.take(524288).orEmpty())
                     }
                 }
@@ -5018,7 +5126,23 @@ private fun M3uWebBrowserSnifferDialog(
                     smartPageTitle.ifBlank { finalItem.title }.ifBlank { pageTitleState },
                     pageUrlState
                 ).ifBlank { finalItem.title }
-                pendingPlayerTransfer = finalItem.copy(title = resolvedTitle)
+                val activeVlessIdNow = VlessWsProxyEngine.getActiveVlessNode()?.id.orEmpty()
+                val pageCookieStr = runCatching {
+                    val ck1 = CookieManager.getInstance().getCookie(finalItem.url).orEmpty()
+                    val ck2 = CookieManager.getInstance().getCookie(refUrl).orEmpty()
+                    when {
+                        ck1.isNotBlank() -> ck1
+                        else -> ck2
+                    }
+                }.getOrDefault("")
+                pendingPlayerTransfer = finalItem.copy(
+                    title = resolvedTitle,
+                    referer = finalItem.referer.ifBlank { refUrl },
+                    origin = finalItem.origin.ifBlank { VlessWsProxyEngine.resolveOriginFromUrl(refUrl) },
+                    userAgent = finalItem.userAgent.ifBlank { M3U_SNIFFER_USER_AGENT },
+                    localCookie = finalItem.localCookie.ifBlank { pageCookieStr },
+                    requiredVlessNodeId = finalItem.requiredVlessNodeId.ifBlank { activeVlessIdNow }
+                )
             } finally {
                 mainHandler.postDelayed({ directLaunchLock.set(false) }, 1200L)
             }
@@ -5074,10 +5198,20 @@ private fun M3uWebBrowserSnifferDialog(
 
         if (capturedRef.any { it.url == cleanUrl }) return
 
+        val refUrlNow = pageUrlState
+        val ckNow = runCatching {
+            CookieManager.getInstance().getCookie(cleanUrl).orEmpty()
+                .ifBlank { CookieManager.getInstance().getCookie(refUrlNow).orEmpty() }
+        }.getOrDefault("")
         val initialItem = M3uCapturedStreamItem(
             url = cleanUrl,
             formatLabel = format,
-            title = pageTitleState.ifBlank { "فيديو $format" }.take(64)
+            title = pageTitleState.ifBlank { "فيديو $format" }.take(64),
+            referer = refUrlNow,
+            origin = VlessWsProxyEngine.resolveOriginFromUrl(refUrlNow),
+            userAgent = M3U_SNIFFER_USER_AGENT,
+            localCookie = ckNow,
+            requiredVlessNodeId = VlessWsProxyEngine.getActiveVlessNode()?.id.orEmpty()
         )
         lastDiscoveryAtMs = System.currentTimeMillis()
         onStreamCaptured(initialItem)

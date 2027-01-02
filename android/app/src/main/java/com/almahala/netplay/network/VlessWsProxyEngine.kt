@@ -23,6 +23,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
@@ -48,11 +49,93 @@ object VlessWsProxyEngine {
     private val random = SecureRandom()
     private val activeVlessNodeRef = AtomicReference<CloudflareClient.RemoteBrowserProxyConfig?>(null)
 
+    /**
+     * Non-secret + local-only HTTP headers required to play protected streams (e.g. movie.vodu.me).
+     * NOTE: cookie is strictly local to the capturing Host device and must never be broadcast over WebSocket.
+     */
+    data class StreamRequestHeaders(
+        val referer: String = "",
+        val origin: String = "",
+        val userAgent: String = "",
+        val cookie: String = "",
+        val vlessNodeId: String = ""
+    )
+
+    private val streamHeadersByUrl = ConcurrentHashMap<String, StreamRequestHeaders>()
+    private val streamHeadersByHost = ConcurrentHashMap<String, StreamRequestHeaders>()
+    @Volatile
+    private var mediaProbeClientCache: Pair<String, OkHttpClient>? = null
+
     fun setActiveVlessNode(cfg: CloudflareClient.RemoteBrowserProxyConfig?) {
         activeVlessNodeRef.set(cfg)
     }
 
     fun getActiveVlessNode(): CloudflareClient.RemoteBrowserProxyConfig? = activeVlessNodeRef.get()
+
+    fun resolveOriginFromUrl(rawUrl: String): String {
+        val clean = rawUrl.trim()
+        if (clean.isBlank()) return ""
+        return runCatching {
+            val uri = URI(clean)
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            val host = uri.host?.trim().orEmpty()
+            if ((scheme != "http" && scheme != "https") || host.isBlank()) return@runCatching ""
+            val defaultPort = (scheme == "https" && (uri.port == -1 || uri.port == 443)) ||
+                (scheme == "http" && (uri.port == -1 || uri.port == 80))
+            if (defaultPort) "$scheme://$host" else "$scheme://$host:${uri.port}"
+        }.getOrDefault("")
+    }
+
+    fun setStreamHeaders(streamUrl: String, headers: StreamRequestHeaders) {
+        val clean = streamUrl.trim()
+        if (clean.isBlank()) return
+        val sanitized = StreamRequestHeaders(
+            referer = sanitizeHeaderValue(headers.referer, 1024),
+            origin = sanitizeHeaderValue(headers.origin.ifBlank { resolveOriginFromUrl(headers.referer) }, 256),
+            userAgent = sanitizeHeaderValue(headers.userAgent, 512),
+            cookie = sanitizeHeaderValue(headers.cookie, 4096),
+            vlessNodeId = sanitizeHeaderValue(headers.vlessNodeId, 128)
+        )
+        // Preserve previously captured local cookie if an incoming update omits cookie
+        val existingExact = streamHeadersByUrl[clean]
+        val merged = if (sanitized.cookie.isBlank() && existingExact != null && existingExact.cookie.isNotBlank()) {
+            sanitized.copy(cookie = existingExact.cookie)
+        } else {
+            sanitized
+        }
+        streamHeadersByUrl[clean] = merged
+        val host = runCatching { URI(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host.isNotBlank()) {
+            streamHeadersByHost[host] = merged
+        }
+        if (streamHeadersByUrl.size > 64) {
+            val firstKey = streamHeadersByUrl.keys().let { if (it.hasMoreElements()) it.nextElement() else null }
+            if (firstKey != null) streamHeadersByUrl.remove(firstKey)
+        }
+    }
+
+    fun getStreamHeaders(streamUrl: String): StreamRequestHeaders? {
+        val clean = streamUrl.trim()
+        if (clean.isBlank()) return null
+        streamHeadersByUrl[clean]?.let { return it }
+        val host = runCatching { URI(clean).host?.lowercase().orEmpty() }.getOrDefault("")
+        return if (host.isNotBlank()) streamHeadersByHost[host] else null
+    }
+
+    fun buildMediaHeadersMap(streamUrl: String, fallbackUserAgent: String): Map<String, String> {
+        val stored = getStreamHeaders(streamUrl)
+        val out = LinkedHashMap<String, String>()
+        val ua = stored?.userAgent?.takeIf { it.isNotBlank() } ?: sanitizeHeaderValue(fallbackUserAgent, 512)
+        if (ua.isNotBlank()) out["User-Agent"] = ua
+        val ref = stored?.referer?.takeIf { it.isNotBlank() }.orEmpty()
+        if (ref.isNotBlank()) out["Referer"] = ref
+        val origin = stored?.origin?.takeIf { it.isNotBlank() }
+            ?: resolveOriginFromUrl(ref)
+        if (origin.isNotBlank()) out["Origin"] = origin
+        val ck = stored?.cookie?.takeIf { it.isNotBlank() }.orEmpty()
+        if (ck.isNotBlank()) out["Cookie"] = ck
+        return out
+    }
 
     /**
      * Pass-through DNS returning a synthetic address carrying the original hostname so zero
@@ -64,15 +147,34 @@ object VlessWsProxyEngine {
     }
 
     /**
+     * Returns a cached VLESS-routed OkHttpClient for short metadata probes when VLESS is active,
+     * or null when no VLESS+WS+TLS node is currently enabled.
+     */
+    fun getActiveVlessProbeClient(): OkHttpClient? {
+        val active = activeVlessNodeRef.get() ?: return null
+        if (!isVlessWsTlsSupported(active)) return null
+        val key = "${active.id}|${active.host}|${active.port}|${active.uuid}|${active.sni}|${active.wsHost}|${active.wsPath}"
+        val cached = mediaProbeClientCache
+        if (cached != null && cached.first == key) return cached.second
+        val client = createVlessHttpClientForMedia(active, connectTimeoutSec = 7L, readTimeoutSec = 9L)
+        mediaProbeClientCache = key to client
+        return client
+    }
+
+    /**
      * Creates an OkHttpClient routed strictly through the given VLESS+WS+TLS node using
      * HTTP/1.1 + retry for maximum stability across WS/TLS tunnels (e.g., Media3 ExoPlayer).
      */
     fun createVlessHttpClientForMedia(
         cfg: CloudflareClient.RemoteBrowserProxyConfig,
         connectTimeoutSec: Long = 12L,
-        readTimeoutSec: Long = 30L
+        readTimeoutSec: Long = 30L,
+        extraHeaders: Map<String, String> = emptyMap()
     ): OkHttpClient {
-        return OkHttpClient.Builder()
+        val safeHeaders = extraHeaders.entries
+            .filter { it.key.isNotBlank() && it.value.isNotBlank() }
+            .associate { it.key.trim() to sanitizeHeaderValue(it.value, 4096) }
+        val builder = OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
             .dns(createRemoteDns())
             .socketFactory(createVlessWsSocketFactory(cfg))
@@ -83,7 +185,18 @@ object VlessWsProxyEngine {
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(15L, TimeUnit.SECONDS)
-            .build()
+        if (safeHeaders.isNotEmpty()) {
+            builder.addInterceptor { chain ->
+                val reqBuilder = chain.request().newBuilder()
+                for ((hk, hv) in safeHeaders) {
+                    if (chain.request().header(hk) == null && hv.isNotBlank()) {
+                        reqBuilder.header(hk, hv)
+                    }
+                }
+                chain.proceed(reqBuilder.build())
+            }
+        }
+        return builder.build()
     }
 
     fun isVlessWsTlsSupported(cfg: CloudflareClient.RemoteBrowserProxyConfig?): Boolean {

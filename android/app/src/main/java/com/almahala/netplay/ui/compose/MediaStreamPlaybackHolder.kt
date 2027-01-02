@@ -108,6 +108,10 @@ object MediaStreamPlaybackHolder {
     var useWebViewFallback by mutableStateOf(false)
         private set
     var webViewCrashFallback by mutableStateOf(false)
+    @Volatile
+    private var vlessFallbackAttemptedForUrl: String = ""
+    @Volatile
+    private var pendingRequiredVlessNodeId: String = ""
     var isMediaPrepared by mutableStateOf(false)
         private set
     var isResolvingStream by mutableStateOf(false)
@@ -432,12 +436,32 @@ object MediaStreamPlaybackHolder {
         seekSec: Float = 0f,
         liveHint: Boolean? = null,
         forceProxy: Boolean = useCloudProxy,
-        forceReload: Boolean = false
+        forceReload: Boolean = false,
+        referer: String = "",
+        origin: String = "",
+        userAgent: String = "",
+        localCookie: String = "",
+        requiredVlessNodeId: String = ""
     ) {
         val appCtx = context.applicationContext ?: context
         appContextRef = appCtx
         val cleanUrl = streamUrl.trim()
         if (cleanUrl.isEmpty()) return
+        if (referer.isNotBlank() || origin.isNotBlank() || userAgent.isNotBlank() || localCookie.isNotBlank() || requiredVlessNodeId.isNotBlank()) {
+            VlessWsProxyEngine.setStreamHeaders(
+                cleanUrl,
+                VlessWsProxyEngine.StreamRequestHeaders(
+                    referer = referer,
+                    origin = origin,
+                    userAgent = userAgent,
+                    cookie = localCookie,
+                    vlessNodeId = requiredVlessNodeId
+                )
+            )
+        }
+        if (requiredVlessNodeId.isNotBlank()) {
+            pendingRequiredVlessNodeId = requiredVlessNodeId
+        }
 
         val sameStreamAlreadyLoaded = !forceReload &&
             activeRoomId == roomId &&
@@ -467,6 +491,7 @@ object MediaStreamPlaybackHolder {
         proxyFallbackAttemptedForUrl = ""
         altFactoryAttemptedForUrl = ""
         webViewFallbackAttemptedForUrl = ""
+        vlessFallbackAttemptedForUrl = ""
         playbackErrorText = null
         webViewCrashFallback = false
         useWebViewFallback = false
@@ -580,13 +605,22 @@ object MediaStreamPlaybackHolder {
             }
 
             val ua = resolveUserAgentForStream(rawOriginalUrl)
+            val streamHeaders = VlessWsProxyEngine.buildMediaHeadersMap(rawOriginalUrl, ua)
+            val effectiveUa = streamHeaders["User-Agent"] ?: ua
             val activeVless = VlessWsProxyEngine.getActiveVlessNode()
             val httpFactory: HttpDataSource.Factory = if (activeVless != null && VlessWsProxyEngine.isVlessWsTlsSupported(activeVless)) {
-                OkHttpDataSource.Factory(VlessWsProxyEngine.createVlessHttpClientForMedia(activeVless))
-                    .setUserAgent(ua)
+                OkHttpDataSource.Factory(
+                    VlessWsProxyEngine.createVlessHttpClientForMedia(
+                        cfg = activeVless,
+                        extraHeaders = streamHeaders
+                    )
+                )
+                    .setUserAgent(effectiveUa)
+                    .setDefaultRequestProperties(streamHeaders)
             } else {
                 DefaultHttpDataSource.Factory()
-                    .setUserAgent(ua)
+                    .setUserAgent(effectiveUa)
+                    .setDefaultRequestProperties(streamHeaders)
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(10000)
                     .setReadTimeoutMs(15000)
@@ -719,7 +753,65 @@ object MediaStreamPlaybackHolder {
                         prepareExoPlayer(appCtx, playbackUrl, rawOriginalUrl, !preferHls)
                         return
                     }
-                    // 2. Auto-fallback to Cloudflare Worker proxy if not already proxied
+                    // 2. Smart Auto-VLESS Recovery: if VLESS is not yet active (e.g. late-joining guest or protected portal like movie.vodu.me),
+                    // fetch the authenticated VLESS nodes, activate the matching node, attach derived Referer/Origin, and retry directly over VLESS.
+                    val currentVless = VlessWsProxyEngine.getActiveVlessNode()
+                    if ((currentVless == null || !VlessWsProxyEngine.isVlessWsTlsSupported(currentVless)) &&
+                        vlessFallbackAttemptedForUrl != rawOriginalUrl
+                    ) {
+                        vlessFallbackAttemptedForUrl = rawOriginalUrl
+                        val wantedNodeId = pendingRequiredVlessNodeId.ifBlank {
+                            VlessWsProxyEngine.getStreamHeaders(rawOriginalUrl)?.vlessNodeId.orEmpty()
+                        }
+                        CloudflareClient.fetchVlessNodes(appCtx) { ok, list, activeId, _ ->
+                            val picked = if (ok) {
+                                list.firstOrNull { wantedNodeId.isNotBlank() && it.id == wantedNodeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { activeId.isNotBlank() && it.id == activeId && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { it.isActive && VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                                    ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                            } else null
+                            mainHandler.post {
+                                if (currentStreamUrl != rawOriginalUrl || isReleasedExplicitly) return@post
+                                if (picked != null) {
+                                    VlessWsProxyEngine.setActiveVlessNode(picked)
+                                    val existingMeta = VlessWsProxyEngine.getStreamHeaders(rawOriginalUrl)
+                                    if (existingMeta == null || existingMeta.referer.isBlank()) {
+                                        val derivedOrigin = VlessWsProxyEngine.resolveOriginFromUrl(rawOriginalUrl)
+                                        VlessWsProxyEngine.setStreamHeaders(
+                                            rawOriginalUrl,
+                                            VlessWsProxyEngine.StreamRequestHeaders(
+                                                referer = existingMeta?.referer?.ifBlank { if (derivedOrigin.isNotBlank()) "$derivedOrigin/" else "" }.orEmpty(),
+                                                origin = existingMeta?.origin?.ifBlank { derivedOrigin }.orEmpty(),
+                                                userAgent = existingMeta?.userAgent?.ifBlank { resolveUserAgentForStream(rawOriginalUrl) }.orEmpty(),
+                                                cookie = existingMeta?.cookie.orEmpty(),
+                                                vlessNodeId = picked.id
+                                            )
+                                        )
+                                    }
+                                    altFactoryAttemptedForUrl = ""
+                                    currentEffectiveUrl = rawOriginalUrl
+                                    prepareExoPlayer(appCtx, rawOriginalUrl, rawOriginalUrl, looksLikeHlsStream(rawOriginalUrl))
+                                } else {
+                                    val proxyUrl = buildProxyUrl(appCtx, rawOriginalUrl)
+                                    if (proxyUrl.isNotBlank() && proxyUrl != playbackUrl && proxyFallbackAttemptedForUrl != rawOriginalUrl) {
+                                        proxyFallbackAttemptedForUrl = rawOriginalUrl
+                                        altFactoryAttemptedForUrl = ""
+                                        currentEffectiveUrl = proxyUrl
+                                        prepareExoPlayer(appCtx, proxyUrl, rawOriginalUrl, looksLikeHlsStream(rawOriginalUrl))
+                                    } else if (webViewFallbackAttemptedForUrl != rawOriginalUrl) {
+                                        webViewFallbackAttemptedForUrl = rawOriginalUrl
+                                        releaseExoPlayerOnly()
+                                        isResolvingStream = false
+                                        isMediaPrepared = true
+                                        useWebViewFallback = true
+                                        if (shareVideoAudioEnabled) applyShareVideoAudio(false)
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+                    // 3. Auto-fallback to Cloudflare Worker proxy only if VLESS isn't required/active
                     val proxyUrl = buildProxyUrl(appCtx, rawOriginalUrl)
                     if (proxyUrl.isNotBlank() && proxyUrl != playbackUrl && proxyFallbackAttemptedForUrl != rawOriginalUrl) {
                         proxyFallbackAttemptedForUrl = rawOriginalUrl
@@ -728,7 +820,7 @@ object MediaStreamPlaybackHolder {
                         prepareExoPlayer(appCtx, proxyUrl, rawOriginalUrl, looksLikeHlsStream(rawOriginalUrl))
                         return
                     }
-                    // 3. Fallback to retained HLS.js/HTML5 WebView player for tricky web streams
+                    // 4. Fallback to retained HLS.js/HTML5 WebView player for tricky web streams
                     if (webViewFallbackAttemptedForUrl != rawOriginalUrl) {
                         webViewFallbackAttemptedForUrl = rawOriginalUrl
                         releaseExoPlayerOnly()
