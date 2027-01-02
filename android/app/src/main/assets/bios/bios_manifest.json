@@ -147,9 +147,9 @@
       "id": "nds",
       "short_name": "NDS",
       "status": "not_required",
-      "license": "Built-in FreeBIOS / HLE (melonDS)",
-      "description": "لا يتطلب BIOS — melonDS يعمل بـ FreeBIOS/HLE مدمج ويشغل ألعاب Nintendo DS الحديثة (حجم كل لعبة 8MB – 512MB أقل بكثير من 1GB).",
-      "optional_retail_note": "اختياري: bios7.bin / bios9.bin / firmware.bin",
+      "license": "Built-in FreeBIOS / HLE (melonDS + DeSmuME fallback)",
+      "description": "لا يتطلب BIOS — محرك melonDS مدمج ويعمل فوراً بـ FreeBIOS/HLE مع دعم كامل للّمس وتبديل الشاشات والمايكروفون وإغلاق الغطاء، ومحرك DeSmuME كبديل احتياطي تلقائي.",
+      "optional_retail_note": "اختياري DS: bios7.bin / bios9.bin / firmware.bin • اختياري DSi: dsi_bios7.bin / dsi_bios9.bin / dsi_firmware.bin / dsi_nand.bin",
       "upload_file_name": "nds_bios_pack.zip",
       "files": []
     },

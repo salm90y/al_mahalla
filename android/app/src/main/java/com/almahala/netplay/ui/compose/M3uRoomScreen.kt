@@ -93,6 +93,7 @@ import com.almahala.netplay.UserManager
 import com.almahala.netplay.UserProfile
 import com.almahala.netplay.network.CloudflareClient
 import com.almahala.netplay.network.RealVoipEngine
+import com.almahala.netplay.network.VlessWsProxyEngine
 import com.almahala.netplay.network.ZegoCallManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -4564,6 +4565,11 @@ private fun M3uWebBrowserSnifferDialog(
 
     var isProxyChecking by remember { mutableStateOf(false) }
     var proxyVerifiedOk by remember { mutableStateOf<Boolean?>(null) }
+    var vlessNodes by remember { mutableStateOf<List<CloudflareClient.RemoteBrowserProxyConfig>>(emptyList()) }
+    var isVlessLoading by remember { mutableStateOf(false) }
+    var showV2RaySheet by remember { mutableStateOf(false) }
+    var testingVlessNodeId by remember { mutableStateOf<String?>(null) }
+    var vlessNodeTestResults by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
     val tunnelProxyFailureCount = remember { AtomicInteger(0) }
     val tunnelProxyTrippedUntilMs = remember { AtomicLong(0L) }
     val tunnelFallbackNotified = remember { AtomicBoolean(false) }
@@ -4575,6 +4581,17 @@ private fun M3uWebBrowserSnifferDialog(
                 activeAdminProxyRef.set(cfg)
             }
             onResult?.invoke(ok, if (ok) cfg else activeAdminProxyRef.get())
+        }
+    }
+
+    fun loadVlessNodesFromServer(onResult: ((Boolean, List<CloudflareClient.RemoteBrowserProxyConfig>, String, String?) -> Unit)? = null) {
+        isVlessLoading = true
+        CloudflareClient.fetchVlessNodes(context) { ok, list, activeId, err ->
+            isVlessLoading = false
+            if (ok) {
+                vlessNodes = list
+            }
+            onResult?.invoke(ok, if (ok) list else vlessNodes, activeId, err)
         }
     }
 
@@ -4590,6 +4607,7 @@ private fun M3uWebBrowserSnifferDialog(
                 proxyVerifiedOk = false
             }
         }
+        loadVlessNodesFromServer()
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -4633,40 +4651,54 @@ private fun M3uWebBrowserSnifferDialog(
     val tunnelClientCache = remember { ConcurrentHashMap<String, Pair<OkHttpClient, OkHttpClient>>() }
 
     fun getTunnelClientsForProxy(cfg: CloudflareClient.RemoteBrowserProxyConfig): Pair<OkHttpClient, OkHttpClient> {
-        val key = "${cfg.type}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password}"
+        val key = "${cfg.type}|${cfg.host}|${cfg.port}|${cfg.username}|${cfg.password}|${cfg.uuid}|${cfg.sni}|${cfg.wsHost}|${cfg.wsPath}|${cfg.security}|${cfg.network}"
         return tunnelClientCache.getOrPut(key) {
             val builder = OkHttpClient.Builder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(10, TimeUnit.SECONDS)
-                .writeTimeout(10, TimeUnit.SECONDS)
-                .callTimeout(12, TimeUnit.SECONDS)
+                .connectTimeout(7, TimeUnit.SECONDS)
+                .readTimeout(14, TimeUnit.SECONDS)
+                .writeTimeout(12, TimeUnit.SECONDS)
+                .callTimeout(18, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(false)
 
-            if (cfg.type == "socks5") {
-                val socksFactory = createSocks5hSocketFactory(
-                    proxyHost = cfg.host,
-                    proxyPort = cfg.port,
-                    username = cfg.username,
-                    password = cfg.password
-                )
-                // Pass-through synthetic address preserves target hostname with zero local DNS lookup
-                val remoteDns = object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> =
-                        listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+            when (cfg.type) {
+                "vless" -> {
+                    val vlessFactory = VlessWsProxyEngine.createVlessWsSocketFactory(cfg)
+                    // Pass-through synthetic address preserves target hostname for remote DNS resolution inside VLESS
+                    val remoteDns = object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> =
+                            listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+                    }
+                    builder.proxy(Proxy.NO_PROXY)
+                        .dns(remoteDns)
+                        .socketFactory(vlessFactory)
                 }
-                builder.proxy(Proxy.NO_PROXY)
-                    .dns(remoteDns)
-                    .socketFactory(socksFactory)
-            } else {
-                val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(cfg.host, cfg.port))
-                builder.proxy(javaProxy)
-                if (cfg.username.isNotBlank()) {
-                    builder.proxyAuthenticator { _, response ->
-                        if (response.request.header("Proxy-Authorization") != null) {
-                            null
-                        } else {
-                            val cred = Credentials.basic(cfg.username, cfg.password)
-                            response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                "socks5" -> {
+                    val socksFactory = createSocks5hSocketFactory(
+                        proxyHost = cfg.host,
+                        proxyPort = cfg.port,
+                        username = cfg.username,
+                        password = cfg.password
+                    )
+                    // Pass-through synthetic address preserves target hostname with zero local DNS lookup
+                    val remoteDns = object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> =
+                            listOf(InetAddress.getByAddress(hostname, byteArrayOf(10, 0, 0, 1)))
+                    }
+                    builder.proxy(Proxy.NO_PROXY)
+                        .dns(remoteDns)
+                        .socketFactory(socksFactory)
+                }
+                else -> {
+                    val javaProxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(cfg.host, cfg.port))
+                    builder.proxy(javaProxy)
+                    if (cfg.username.isNotBlank()) {
+                        builder.proxyAuthenticator { _, response ->
+                            if (response.request.header("Proxy-Authorization") != null) {
+                                null
+                            } else {
+                                val cred = Credentials.basic(cfg.username, cfg.password)
+                                response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                            }
                         }
                     }
                 }
@@ -4686,7 +4718,10 @@ private fun M3uWebBrowserSnifferDialog(
             var winningType = cfg.type
             fun trySingleConfig(candidate: CloudflareClient.RemoteBrowserProxyConfig): Pair<Boolean, String> {
                 return try {
-                    if (candidate.type == "vps") {
+                    if (candidate.type == "vless") {
+                        val (vOk, _, vMsg) = VlessWsProxyEngine.probeVlessWsEndToEnd(candidate)
+                        vOk to vMsg
+                    } else if (candidate.type == "vps") {
                         val vpsBase = candidate.vpsUrl.trim().trimEnd('/')
                         if (vpsBase.isBlank()) {
                             false to "رابط VPS غير مضبوط"
@@ -5023,7 +5058,7 @@ private fun M3uWebBrowserSnifferDialog(
             proxyVerifiedOk = null
             loadAdminProxyFromServer { fetchOk, cfg ->
                 val localVps = customVpsProxyUrlRef.get().trim()
-                if (cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https" || cfg.type == "vps")) {
+                if (cfg != null && (cfg.type == "socks5" || cfg.type == "http" || cfg.type == "https" || cfg.type == "vps" || cfg.type == "vless")) {
                     probeActiveProxyConnectivity(cfg) { ok, ms, detail, winType ->
                         isProxyChecking = false
                         if (ok) {
@@ -5033,11 +5068,12 @@ private fun M3uWebBrowserSnifferDialog(
                             tunnelProxyFailureCount.set(0)
                             tunnelProxyTrippedUntilMs.set(0L)
                             proxyVerifiedOk = true
-                            Toast.makeText(
-                                context,
-                                "البروكسي فعّال (${effectiveCfg.type.uppercase()} • ${effectiveCfg.host}:${effectiveCfg.port} • $ms ms)",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val labelTxt = if (effectiveCfg.type == "vless") {
+                                "توراي فعّال (${effectiveCfg.label.ifBlank { effectiveCfg.sni.ifBlank { effectiveCfg.host } }} • $ms ms)"
+                            } else {
+                                "البروكسي فعّال (${effectiveCfg.type.uppercase()} • ${effectiveCfg.host}:${effectiveCfg.port} • $ms ms)"
+                            }
+                            Toast.makeText(context, labelTxt, Toast.LENGTH_SHORT).show()
                         } else {
                             proxyVerifiedOk = false
                             tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
@@ -5063,7 +5099,7 @@ private fun M3uWebBrowserSnifferDialog(
                     Toast.makeText(
                         context,
                         if (fetchOk) {
-                            "لا يوجد بروكسي مفعّل في تطبيق الأدمن حالياً — افتح الأدمن وفعّل مفتاح التشغيل بجانب البروكسي"
+                            "لا يوجد بروكسي أو عقدة توراي مفعّلة في تطبيق الأدمن حالياً"
                         } else {
                             "تعذر جلب إعدادات البروكسي من الخادم — تأكد من الاتصال وتحديث الخادم"
                         },
@@ -5080,9 +5116,89 @@ private fun M3uWebBrowserSnifferDialog(
             tunnelProxyFailureCount.set(0)
             tunnelProxyTrippedUntilMs.set(0L)
             tunnelFallbackNotified.set(false)
-            Toast.makeText(context, "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "تم إيقاف البروكسي / توراي", Toast.LENGTH_SHORT).show()
             runCatching { webViewRef.get()?.clearCache(false) }
             webViewRef.get()?.reload()
+        }
+    }
+
+    fun activateVlessNodeInBrowser(node: CloudflareClient.RemoteBrowserProxyConfig) {
+        if (!VlessWsProxyEngine.isVlessWsTlsSupported(node)) {
+            Toast.makeText(
+                context,
+                "هذه العقدة (${node.network.uppercase()}/${node.security.uppercase()}) تعمل عبر تطبيق توراي الخارجي — جاري فتحها",
+                Toast.LENGTH_LONG
+            ).show()
+            VlessWsProxyEngine.openInExternalV2RayApp(context, node)
+            return
+        }
+        cfBlockedHosts.clear()
+        tunnelProxyFailureCount.set(0)
+        tunnelProxyTrippedUntilMs.set(0L)
+        tunnelFallbackNotified.set(false)
+        activeAdminProxy = node
+        activeAdminProxyRef.set(node)
+        isProxyEnabled = true
+        proxyEnabledRef.set(true)
+        isProxyChecking = true
+        proxyVerifiedOk = null
+        showV2RaySheet = false
+        probeActiveProxyConnectivity(node) { ok, ms, detail, _ ->
+            isProxyChecking = false
+            if (ok) {
+                proxyVerifiedOk = true
+                vlessNodeTestResults = vlessNodeTestResults + (node.id to (true to "متصل ($ms ms)"))
+                Toast.makeText(
+                    context,
+                    "تم تشغيل توراي: ${node.label.ifBlank { node.host }} ($ms ms)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                proxyVerifiedOk = false
+                tunnelProxyTrippedUntilMs.set(System.currentTimeMillis() + 30_000L)
+                vlessNodeTestResults = vlessNodeTestResults + (node.id to (false to detail))
+                Toast.makeText(context, "تعذر الاتصال بعقدة توراي: $detail", Toast.LENGTH_LONG).show()
+            }
+            runCatching { webViewRef.get()?.clearCache(false) }
+            webViewRef.get()?.reload()
+        }
+    }
+
+    fun handleV2RayButtonTap() {
+        val currentIsVlessActive = isProxyEnabled && activeAdminProxy?.type == "vless"
+        if (currentIsVlessActive) {
+            // Open quick selector & controls sheet when already active so user can switch node, open external app, or turn off
+            loadVlessNodesFromServer()
+            showV2RaySheet = true
+            return
+        }
+        val cached = vlessNodes
+        if (cached.isNotEmpty()) {
+            if (cached.size == 1) {
+                activateVlessNodeInBrowser(cached.first())
+            } else {
+                val activeFirst = cached.firstOrNull { it.isActive } ?: cached.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) }
+                if (activeFirst != null) {
+                    activateVlessNodeInBrowser(activeFirst)
+                } else {
+                    showV2RaySheet = true
+                }
+            }
+            return
+        }
+        isProxyChecking = true
+        loadVlessNodesFromServer { ok, list, _, err ->
+            isProxyChecking = false
+            if (!ok) {
+                Toast.makeText(context, err ?: "تعذر جلب عقد توراي", Toast.LENGTH_SHORT).show()
+                showV2RaySheet = true
+            } else if (list.isEmpty()) {
+                Toast.makeText(context, "لا توجد عقد توراي مفعّلة في تطبيق الأدمن حالياً", Toast.LENGTH_LONG).show()
+                showV2RaySheet = true
+            } else {
+                val preferred = list.firstOrNull { it.isActive } ?: list.firstOrNull { VlessWsProxyEngine.isVlessWsTlsSupported(it) } ?: list.first()
+                activateVlessNodeInBrowser(preferred)
+            }
         }
     }
 
@@ -5114,7 +5230,211 @@ private fun M3uWebBrowserSnifferDialog(
                 }
             } catch (_: Throwable) {}
             webViewRef.set(null)
+            tunnelClientCache.clear()
         }
+    }
+
+    if (showV2RaySheet) {
+        val currentVlessId = if (isProxyEnabled && activeAdminProxy?.type == "vless") activeAdminProxy?.id.orEmpty() else ""
+        AlertDialog(
+            onDismissRequest = { showV2RaySheet = false },
+            containerColor = surfaceBg,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Bolt, contentDescription = null, tint = Color(0xFF06B6D4))
+                        Text(
+                            text = "توراي (V2Ray / VLESS)",
+                            fontFamily = TajawalFontFamily,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp,
+                            color = textPrimary
+                        )
+                    }
+                    IconButton(onClick = { loadVlessNodesFromServer() }, enabled = !isVlessLoading, modifier = Modifier.size(32.dp)) {
+                        if (isVlessLoading) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, color = Color(0xFF06B6D4), modifier = Modifier.size(16.dp))
+                        } else {
+                            Icon(Icons.Default.Refresh, contentDescription = "تحديث", tint = Color(0xFF06B6D4), modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (vlessNodes.isEmpty()) {
+                        Text(
+                            text = if (isVlessLoading) "جاري جلب عقد توراي من الخادم..." else "لا توجد عقد توراي مفعّلة حالياً — أضف أو فعّل عقدة من تطبيق الأدمن (قسم توراي / البروكسي).",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 12.sp,
+                            color = textSecondary
+                        )
+                    } else {
+                        vlessNodes.forEach { node ->
+                            val isRunningThis = currentVlessId == node.id
+                            val wsSupported = VlessWsProxyEngine.isVlessWsTlsSupported(node)
+                            val testRes = vlessNodeTestResults[node.id]
+                            val isTestingThis = testingVlessNodeId == node.id
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isRunningThis) Color(0xFF06B6D4).copy(alpha = 0.14f) else inputBg,
+                                border = BorderStroke(1.dp, if (isRunningThis) Color(0xFF06B6D4) else borderColor),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = node.label.ifBlank { node.sni.ifBlank { node.host } },
+                                                fontFamily = TajawalFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                color = textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${node.network.uppercase().ifBlank { "WS" }} • ${node.security.uppercase().ifBlank { "TLS" }} • ${node.host}:${node.port}",
+                                                fontSize = 10.5.sp,
+                                                color = textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (node.sni.isNotBlank()) {
+                                                Text(
+                                                    text = "SNI: ${node.sni}",
+                                                    fontSize = 10.sp,
+                                                    color = textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        if (isRunningThis) {
+                                            Text(
+                                                text = "يعمل",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = TajawalFontFamily,
+                                                color = Color(0xFF06B6D4)
+                                            )
+                                        }
+                                    }
+
+                                    if (isTestingThis || testRes != null) {
+                                        Text(
+                                            text = if (isTestingThis) "جاري فحص الاتصال..." else testRes!!.second,
+                                            fontFamily = TajawalFontFamily,
+                                            fontSize = 10.5.sp,
+                                            color = when {
+                                                isTestingThis -> Color(0xFFF59E0B)
+                                                testRes?.first == true -> Color(0xFF10B981)
+                                                else -> Color(0xFFEF4444)
+                                            }
+                                        )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Button(
+                                            onClick = { activateVlessNodeInBrowser(node) },
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = if (wsSupported) Color(0xFF06B6D4) else Color(0xFF7C3AED),
+                                                contentColor = Color.White
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.weight(1f).height(34.dp)
+                                        ) {
+                                            Text(
+                                                text = if (wsSupported) {
+                                                    if (isRunningThis) "إعادة ربط" else "تشغيل"
+                                                } else "فتح بالتطبيق",
+                                                fontFamily = TajawalFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 11.5.sp
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                testingVlessNodeId = node.id
+                                                coroutineScope.launch(Dispatchers.IO) {
+                                                    val (ok, _, msg) = VlessWsProxyEngine.probeVlessWsEndToEnd(node)
+                                                    withContext(Dispatchers.Main) {
+                                                        testingVlessNodeId = null
+                                                        vlessNodeTestResults = vlessNodeTestResults + (node.id to (ok to msg))
+                                                    }
+                                                }
+                                            },
+                                            enabled = !isTestingThis,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.height(34.dp)
+                                        ) {
+                                            Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp)
+                                        }
+                                        IconButton(
+                                            onClick = { VlessWsProxyEngine.copyVlessUri(context, node) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = "نسخ الرابط", tint = textSecondary, modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { VlessWsProxyEngine.openInExternalV2RayApp(context, node) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(Icons.Default.OpenInNew, contentDescription = "فتح في تطبيق توراي", tint = Color(0xFF06B6D4), modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (currentVlessId.isNotBlank()) {
+                    TextButton(
+                        onClick = {
+                            isProxyEnabled = false
+                            isProxyChecking = false
+                            proxyVerifiedOk = null
+                            proxyEnabledRef.set(false)
+                            tunnelProxyFailureCount.set(0)
+                            tunnelProxyTrippedUntilMs.set(0L)
+                            showV2RaySheet = false
+                            Toast.makeText(context, "تم إيقاف نفق توراي", Toast.LENGTH_SHORT).show()
+                            runCatching { webViewRef.get()?.clearCache(false) }
+                            webViewRef.get()?.reload()
+                        }
+                    ) {
+                        Text("إيقاف توراي", fontFamily = TajawalFontFamily, fontWeight = FontWeight.Bold, color = Color(0xFFEF4444))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showV2RaySheet = false }) {
+                    Text("إغلاق", fontFamily = TajawalFontFamily, color = textSecondary)
+                }
+            }
+        )
     }
 
     if (showVpsConfigDialog) {
@@ -5305,6 +5625,61 @@ private fun M3uWebBrowserSnifferDialog(
                                                 }
                                             )
                                         }
+                                    }
+                                }
+
+                                // Compact Icon-Only V2Ray (توراي) Launch / Switcher Button
+                                val isVlessActiveNow = isProxyEnabled && activeAdminProxy?.type == "vless"
+                                val v2rayTint = when {
+                                    isProxyChecking && activeAdminProxy?.type == "vless" -> Color(0xFFF59E0B)
+                                    isVlessActiveNow && proxyVerifiedOk == true -> Color(0xFF06B6D4)
+                                    isVlessActiveNow && proxyVerifiedOk == false -> Color(0xFFEF4444)
+                                    isVlessActiveNow -> Color(0xFF06B6D4)
+                                    vlessNodes.isNotEmpty() -> Color(0xFF0EA5E9)
+                                    else -> textSecondary
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isVlessActiveNow) Color(0xFF06B6D4).copy(alpha = 0.18f)
+                                            else if (vlessNodes.isNotEmpty()) Color(0xFF0EA5E9).copy(alpha = 0.10f)
+                                            else Color.Transparent
+                                        )
+                                        .combinedClickable(
+                                            onClick = { handleV2RayButtonTap() },
+                                            onLongClick = {
+                                                loadVlessNodesFromServer()
+                                                showV2RaySheet = true
+                                            }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isProxyChecking && activeAdminProxy?.type == "vless") {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 2.dp,
+                                            color = v2rayTint,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Bolt,
+                                            contentDescription = "تشغيل في توراي",
+                                            tint = v2rayTint,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                    if (isVlessActiveNow) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(4.dp)
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (proxyVerifiedOk == false) Color(0xFFEF4444) else Color(0xFF22C55E))
+                                                .border(1.dp, Color.White, CircleShape)
+                                        )
                                     }
                                 }
 
@@ -5890,10 +6265,12 @@ private fun M3uWebBrowserSnifferDialog(
                                                             val reqMethod = request?.method ?: "GET"
                                                             val reqHost = runCatching { Uri.parse(u).host?.lowercase().orEmpty() }.getOrDefault("")
                                                             val adminCfg = activeAdminProxyRef.get()
-                                                            val isTunnelProxy = adminCfg != null &&
-                                                                (adminCfg.type == "socks5" || adminCfg.type == "http" || adminCfg.type == "https") &&
-                                                                adminCfg.host.isNotBlank() &&
-                                                                adminCfg.port in 1..65535
+                                                            val isTunnelProxy = adminCfg != null && (
+                                                                ((adminCfg.type == "socks5" || adminCfg.type == "http" || adminCfg.type == "https") &&
+                                                                    adminCfg.host.isNotBlank() &&
+                                                                    adminCfg.port in 1..65535) ||
+                                                                    VlessWsProxyEngine.isVlessWsTlsSupported(adminCfg)
+                                                            )
                                                             val activeVps = customVpsProxyUrlRef.get().trim().trimEnd('/')
                                                                 .ifBlank { if (adminCfg?.type == "vps") adminCfg.vpsUrl.trim().trimEnd('/') else "" }
 

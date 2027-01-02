@@ -5754,24 +5754,70 @@ override fun onResponse(call: Call, response: Response) {
     data class RemoteBrowserProxyConfig(
         val id: String = "",
         val label: String = "",
-        val type: String = "", // "socks5" | "http" | "https" | "vps"
+        val type: String = "", // "socks5" | "http" | "https" | "vps" | "vless"
         val host: String = "",
         val port: Int = 0,
         val username: String = "",
         val password: String = "",
-        val vpsUrl: String = ""
+        val vpsUrl: String = "",
+        // V2Ray / VLESS fields
+        val uuid: String = "",
+        val network: String = "",
+        val security: String = "",
+        val sni: String = "",
+        val wsHost: String = "",
+        val wsPath: String = "",
+        val encryption: String = "none",
+        val flow: String = "",
+        val fingerprint: String = "",
+        val publicKey: String = "",
+        val shortId: String = "",
+        val alpn: String = "",
+        val rawUri: String = "",
+        val isEnabled: Boolean = true,
+        val isActive: Boolean = false
     )
+
+    private fun parseRemoteBrowserProxyConfig(pObj: JSONObject): RemoteBrowserProxyConfig {
+        return RemoteBrowserProxyConfig(
+            id = pObj.optString("id", ""),
+            label = pObj.optString("label", ""),
+            type = pObj.optString("type", "").lowercase(),
+            host = pObj.optString("host", ""),
+            port = pObj.optInt("port", 0),
+            username = pObj.optString("username", ""),
+            password = pObj.optString("password", ""),
+            vpsUrl = pObj.optString("vpsUrl", "").trim().trimEnd('/'),
+            uuid = pObj.optString("uuid", ""),
+            network = pObj.optString("network", ""),
+            security = pObj.optString("security", ""),
+            sni = pObj.optString("sni", ""),
+            wsHost = pObj.optString("wsHost", ""),
+            wsPath = pObj.optString("wsPath", ""),
+            encryption = pObj.optString("encryption", "none").ifBlank { "none" },
+            flow = pObj.optString("flow", ""),
+            fingerprint = pObj.optString("fingerprint", ""),
+            publicKey = pObj.optString("publicKey", ""),
+            shortId = pObj.optString("shortId", ""),
+            alpn = pObj.optString("alpn", ""),
+            rawUri = pObj.optString("rawUri", ""),
+            isEnabled = if (pObj.has("isEnabled")) pObj.optBoolean("isEnabled", true) else true,
+            isActive = pObj.optBoolean("isActive", false)
+        )
+    }
 
     fun fetchActiveBrowserProxy(
         context: Context,
         callback: (Boolean, RemoteBrowserProxyConfig?) -> Unit
     ) {
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url("${effectiveApiBaseUrl(context)}/api/browser-proxy/active")
             .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
-            .build()
-        httpClient.newCall(req).enqueue(object : Callback {
+        getAuthToken(context)?.takeIf { it.isNotBlank() }?.let { token ->
+            reqBuilder.header("Authorization", "Bearer $token")
+        }
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 mainHandler.post { callback(false, null) }
             }
@@ -5791,19 +5837,54 @@ override fun onResponse(call: Call, response: Response) {
                             mainHandler.post { callback(true, null) }
                             return
                         }
-                        val cfg = RemoteBrowserProxyConfig(
-                            id = pObj.optString("id", ""),
-                            label = pObj.optString("label", ""),
-                            type = pObj.optString("type", "").lowercase(),
-                            host = pObj.optString("host", ""),
-                            port = pObj.optInt("port", 0),
-                            username = pObj.optString("username", ""),
-                            password = pObj.optString("password", ""),
-                            vpsUrl = pObj.optString("vpsUrl", "").trim().trimEnd('/')
-                        )
+                        val cfg = parseRemoteBrowserProxyConfig(pObj)
                         mainHandler.post { callback(true, cfg) }
                     } catch (_: Exception) {
                         mainHandler.post { callback(false, null) }
+                    }
+                }
+            }
+        })
+    }
+
+    fun fetchVlessNodes(
+        context: Context,
+        callback: (Boolean, List<RemoteBrowserProxyConfig>, String, String?) -> Unit
+    ) {
+        val reqBuilder = Request.Builder()
+            .url("${effectiveApiBaseUrl(context)}/api/browser-proxy/vless-nodes")
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .get()
+        val token = getAuthToken(context).orEmpty()
+        if (token.isBlank()) {
+            mainHandler.post { callback(false, emptyList(), "", "يرجى تسجيل الدخول أولاً") }
+            return
+        }
+        reqBuilder.header("Authorization", "Bearer $token")
+        httpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                mainHandler.post { callback(false, emptyList(), "", e.message ?: "تعذر الاتصال بالخادم") }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val msg = runCatching { JSONObject(raw).optString("error") }.getOrDefault("").ifBlank { "تعذر جلب عقد توراي (${resp.code})" }
+                        mainHandler.post { callback(false, emptyList(), "", msg) }
+                        return
+                    }
+                    try {
+                        val json = JSONObject(raw)
+                        val activeId = json.optString("activeId", "")
+                        val arr = json.optJSONArray("nodes") ?: JSONArray()
+                        val list = mutableListOf<RemoteBrowserProxyConfig>()
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { list.add(parseRemoteBrowserProxyConfig(it)) }
+                        }
+                        mainHandler.post { callback(true, list, activeId, null) }
+                    } catch (e: Exception) {
+                        mainHandler.post { callback(false, emptyList(), "", e.message ?: "تعذر تحليل قائمة توراي") }
                     }
                 }
             }

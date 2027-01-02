@@ -846,10 +846,44 @@ object Ps1GamesManager {
                 }
             }
         }
-        // Nintendo DS (melonDS) stores optional BIOS inside system/melonDS/ AND system/
+        // Nintendo DS / DSi (melonDS & DeSmuME) stores optional BIOS inside system/melonDS/ AND system/
         if (emulatorId.equals("nds", true) || emulatorId.equals("ds", true)) {
-            val ndsDir = File(sysDir, "melonDS").apply { if (!exists()) mkdirs() }
-            File(ndsDir, safeName).writeBytes(bytes)
+            val ndsDirs = listOf(
+                File(sysDir, "melonDS").apply { if (!exists()) mkdirs() },
+                sysDir
+            )
+            val ndsCanonical = File(sysDir, "melonDS").canonicalPath + File.separator
+            val sysCanonical = sysDir.canonicalPath + File.separator
+            if (safeName.endsWith(".zip", true)) {
+                runCatching {
+                    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(bytes)).use { zis ->
+                        var entry = zis.nextEntry
+                        while (entry != null) {
+                            if (!entry.isDirectory) {
+                                val entryName = File(entry.name).name
+                                if (entryName.isNotBlank()) {
+                                    val entryBytes = zis.readBytes()
+                                    val outMelon = File(ndsDirs[0], entryName)
+                                    val outSys = File(ndsDirs[1], entryName)
+                                    if (outMelon.canonicalPath.startsWith(ndsCanonical)) {
+                                        outMelon.writeBytes(entryBytes)
+                                    }
+                                    if (outSys.canonicalPath.startsWith(sysCanonical)) {
+                                        outSys.writeBytes(entryBytes)
+                                    }
+                                }
+                            }
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                        }
+                    }
+                }
+            } else {
+                val outMelon = File(ndsDirs[0], safeName)
+                if (outMelon.canonicalPath.startsWith(ndsCanonical)) {
+                    outMelon.writeBytes(bytes)
+                }
+            }
         }
     }
 

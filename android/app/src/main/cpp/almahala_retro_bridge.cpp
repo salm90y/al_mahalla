@@ -106,6 +106,7 @@ static retro_unserialize_t g_retro_unserialize = nullptr;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_0RGB1555;
 static bool g_is_genesis_core = false;
 static bool g_is_psp_core = false;
+static std::atomic<bool> g_is_nds_core{false};
 static std::atomic<bool> g_is_play_ps2_core{false};
 static std::atomic<bool> g_core_fatal_error{false};
 static std::atomic<bool> g_core_init_exception{false};
@@ -245,6 +246,61 @@ static const char *psp_tex_scale_str(int texScale) {
 }
 static std::atomic<uint16_t> g_p1_input_mask{0};
 static std::atomic<uint16_t> g_p2_input_mask{0};
+// Nintendo DS touchscreen / stylus pointer (libretro normalized range: -32767..+32767)
+static std::atomic<int16_t> g_pointer_x{0};
+static std::atomic<int16_t> g_pointer_y{0};
+static std::atomic<bool> g_pointer_pressed{false};
+// Rendered viewport bounds for exact touch coordinate conversion (HW vs SW surface)
+static std::atomic<bool> g_last_render_is_hw{false};
+static std::atomic<int> g_last_hw_surf_w{0};
+static std::atomic<int> g_last_hw_surf_h{0};
+static std::atomic<int> g_last_hw_dst_x{0};
+static std::atomic<int> g_last_hw_dst_y{0};
+static std::atomic<int> g_last_hw_dst_w{0};
+static std::atomic<int> g_last_hw_dst_h{0};
+// Nintendo DS live runtime configuration (melonDS + DeSmuME)
+// Layout: 0=Top/Bottom, 1=Left/Right, 2=Hybrid Top, 3=Hybrid Bottom, 4=Top Only, 5=Bottom Only, 6=Bottom/Top, 7=Right/Left
+static std::atomic<int> g_nds_layout_mode{0};
+static std::atomic<int> g_nds_screen_gap{0};
+static std::atomic<int> g_nds_console_mode{0}; // 0=DS, 1=DSi
+static std::atomic<bool> g_nds_mic_blow{false};
+static std::atomic<bool> g_nds_lid_closed{false};
+static std::atomic<bool> g_nds_has_external_bios{false};
+
+static const char *melonds_layout_str(int mode) {
+    switch (mode) {
+        case 1: return "Left/Right";
+        case 2: return "Hybrid Top";
+        case 3: return "Hybrid Bottom";
+        case 4: return "Top Only";
+        case 5: return "Bottom Only";
+        case 6: return "Bottom/Top";
+        case 7: return "Right/Left";
+        default: return "Top/Bottom";
+    }
+}
+
+static const char *desmume_layout_str(int mode) {
+    switch (mode) {
+        case 1: return "left/right";
+        case 2: return "hybrid/top";
+        case 3: return "hybrid/bottom";
+        case 4: return "top only";
+        case 5: return "bottom only";
+        case 6: return "bottom/top";
+        case 7: return "right/left";
+        default: return "top/bottom";
+    }
+}
+
+static const char *nds_gap_str(int gap) {
+    if (gap >= 90) return "90";
+    if (gap >= 64) return "64";
+    if (gap >= 32) return "32";
+    if (gap >= 16) return "16";
+    return "0";
+}
+
 static double g_core_sample_rate = 44100.0;
 static std::atomic<double> g_core_fps{60.0};
 static double g_resample_phase = 0.0;
@@ -877,6 +933,13 @@ static void hw_blit_fbo_to_window_surface(unsigned frameW, unsigned frameH) {
         dstX = (surfW - dstW) / 2;
         dstY = (surfH - dstH) / 2;
     }
+    g_last_render_is_hw.store(true, std::memory_order_relaxed);
+    g_last_hw_surf_w.store(surfW, std::memory_order_relaxed);
+    g_last_hw_surf_h.store(surfH, std::memory_order_relaxed);
+    g_last_hw_dst_x.store(dstX, std::memory_order_relaxed);
+    g_last_hw_dst_y.store(dstY, std::memory_order_relaxed);
+    g_last_hw_dst_w.store(dstW, std::memory_order_relaxed);
+    g_last_hw_dst_h.store(dstH, std::memory_order_relaxed);
 
     // Save core GL state completely (preserves separate GL_READ/DRAW_FRAMEBUFFER on GLES 3.0 for Play! glBlitFramebuffer)
     GLint prevFbo = 0, prevReadFbo = 0, prevDrawFbo = 0, prevProg = 0, prevActiveTex = GL_TEXTURE0, prevTex0 = 0, prevArrBuf = 0, prevVao = 0;
@@ -1091,6 +1154,7 @@ static void retro_video_refresh_cb(const void *data, unsigned width, unsigned he
             g_last_window_format = appliedFormat;
         }
     }
+    g_last_render_is_hw.store(false, std::memory_order_relaxed);
 
     ANativeWindow_Buffer b;
     if (ANativeWindow_lock(g_native_window, &b, nullptr) != 0) {
@@ -1478,22 +1542,37 @@ static void retro_audio_sample_cb(int16_t left, int16_t right) {
 }
 static void retro_input_poll_cb(void) {}
 
-static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned, unsigned id) {
-    if ((device & 0xFF) != RETRO_DEVICE_JOYPAD) return 0;
+static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
+    const unsigned baseDevice = (device & 0xFF);
+    if (baseDevice == RETRO_DEVICE_POINTER) {
+        if (port != 0 || index != 0) return 0;
+        const bool pressed = g_pointer_pressed.load(std::memory_order_relaxed);
+        switch (id) {
+            case RETRO_DEVICE_ID_POINTER_X: return g_pointer_x.load(std::memory_order_relaxed);
+            case RETRO_DEVICE_ID_POINTER_Y: return g_pointer_y.load(std::memory_order_relaxed);
+            case RETRO_DEVICE_ID_POINTER_PRESSED: return pressed ? 1 : 0;
+            case RETRO_DEVICE_ID_POINTER_COUNT: return pressed ? 1 : 0;
+            default: return 0;
+        }
+    }
+    if (baseDevice != RETRO_DEVICE_JOYPAD) return 0;
     const uint16_t m = port == 0
         ? g_p1_input_mask.load(std::memory_order_relaxed)
         : g_p2_input_mask.load(std::memory_order_relaxed);
+    const bool isNds = (port == 0) && g_is_nds_core.load(std::memory_order_relaxed);
     switch (id) {
-        case RETRO_DEVICE_ID_JOYPAD_B: return (m & (1 << 0)) ? 1 : 0; // Cross
-        case RETRO_DEVICE_ID_JOYPAD_A: return (m & (1 << 1)) ? 1 : 0; // Circle
-        case RETRO_DEVICE_ID_JOYPAD_Y: return (m & (1 << 2)) ? 1 : 0; // Square
-        case RETRO_DEVICE_ID_JOYPAD_X: return (m & (1 << 3)) ? 1 : 0; // Triangle
-        case RETRO_DEVICE_ID_JOYPAD_L: return (m & (1 << 4)) ? 1 : 0; // L1
-        case RETRO_DEVICE_ID_JOYPAD_R: return (m & (1 << 5)) ? 1 : 0; // R1
+        case RETRO_DEVICE_ID_JOYPAD_B: return (m & (1 << 0)) ? 1 : 0; // Cross / NDS B
+        case RETRO_DEVICE_ID_JOYPAD_A: return (m & (1 << 1)) ? 1 : 0; // Circle / NDS A
+        case RETRO_DEVICE_ID_JOYPAD_Y: return (m & (1 << 2)) ? 1 : 0; // Square / NDS Y
+        case RETRO_DEVICE_ID_JOYPAD_X: return (m & (1 << 3)) ? 1 : 0; // Triangle / NDS X
+        case RETRO_DEVICE_ID_JOYPAD_L: return (m & (1 << 4)) ? 1 : 0; // L1 / NDS L
+        case RETRO_DEVICE_ID_JOYPAD_R: return (m & (1 << 5)) ? 1 : 0; // R1 / NDS R
         case RETRO_DEVICE_ID_JOYPAD_L2: return (m & (1 << 6)) ? 1 : 0; // L2
-        case RETRO_DEVICE_ID_JOYPAD_R2: return (m & (1 << 7)) ? 1 : 0; // R2
+        case RETRO_DEVICE_ID_JOYPAD_R2: return ((m & (1 << 7)) || (isNds && g_nds_lid_closed.load(std::memory_order_relaxed))) ? 1 : 0; // R2 / NDS Close Lid
         case RETRO_DEVICE_ID_JOYPAD_SELECT: return (m & (1 << 8)) ? 1 : 0;
         case RETRO_DEVICE_ID_JOYPAD_START: return (m & (1 << 9)) ? 1 : 0;
+        case RETRO_DEVICE_ID_JOYPAD_L3: return ((m & (1 << 10)) || (isNds && g_nds_mic_blow.load(std::memory_order_relaxed))) ? 1 : 0; // L3 / NDS Mic Blow
+        case RETRO_DEVICE_ID_JOYPAD_R3: return (m & (1 << 11)) ? 1 : 0; // R3
         case RETRO_DEVICE_ID_JOYPAD_UP: return (m & (1 << 12)) ? 1 : 0;
         case RETRO_DEVICE_ID_JOYPAD_DOWN: return (m & (1 << 13)) ? 1 : 0;
         case RETRO_DEVICE_ID_JOYPAD_LEFT: return (m & (1 << 14)) ? 1 : 0;
@@ -1712,29 +1791,56 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "4-point 3rd order";
                 return true;
             }
-            // melonDS (Nintendo DS) options
+            // melonDS (Nintendo DS / DSi) verified core options
             if (strcmp(var->key, "melonds_console_mode") == 0) {
-                var->value = "DS";
+                var->value = (g_nds_console_mode.load(std::memory_order_relaxed) == 1) ? "DSi" : "DS";
                 return true;
             }
             if (strcmp(var->key, "melonds_boot_directly") == 0) {
                 var->value = "enabled";
                 return true;
             }
+            if (strcmp(var->key, "melonds_dsi_sdcard") == 0) {
+                var->value = "enabled";
+                return true;
+            }
+            if (strcmp(var->key, "melonds_touch_mode") == 0) {
+                var->value = "Touch";
+                return true;
+            }
+            if (strcmp(var->key, "melonds_swapscreen_mode") == 0) {
+                var->value = "Toggle";
+                return true;
+            }
             if (strcmp(var->key, "melonds_screen_layout") == 0) {
-                var->value = "Top/Bottom";
+                var->value = melonds_layout_str(g_nds_layout_mode.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "melonds_hybrid_small_screen") == 0) {
+                var->value = "Duplicate";
                 return true;
             }
             if (strcmp(var->key, "melonds_screen_gap") == 0) {
-                var->value = "0";
+                var->value = nds_gap_str(g_nds_screen_gap.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "melonds_mic_input") == 0) {
+                var->value = g_nds_mic_blow.load(std::memory_order_relaxed) ? "Blow Noise" : "None";
                 return true;
             }
             if (strcmp(var->key, "melonds_threaded_renderer") == 0) {
                 var->value = "enabled";
                 return true;
             }
-            if (strcmp(var->key, "melonds_jit_enable") == 0 || strcmp(var->key, "melonds_jit_fast_memory") == 0) {
+            if (strcmp(var->key, "melonds_jit_enable") == 0 ||
+                strcmp(var->key, "melonds_jit_fast_memory") == 0 ||
+                strcmp(var->key, "melonds_jit_branch_optimisations") == 0 ||
+                strcmp(var->key, "melonds_jit_literal_optimisations") == 0) {
                 var->value = "enabled";
+                return true;
+            }
+            if (strcmp(var->key, "melonds_jit_block_size") == 0) {
+                var->value = "32";
                 return true;
             }
             if (strcmp(var->key, "melonds_audio_bitrate") == 0) {
@@ -1745,8 +1851,47 @@ static bool retro_environment_cb(unsigned cmd, void *data) {
                 var->value = "Linear";
                 return true;
             }
-            if (strcmp(var->key, "melonds_use_fw_settings") == 0) {
+            if (strcmp(var->key, "melonds_language") == 0) {
+                var->value = "English";
+                return true;
+            }
+            if (strcmp(var->key, "melonds_use_fw_settings") == 0 ||
+                strcmp(var->key, "melonds_randomize_mac_address") == 0) {
                 var->value = "disabled";
+                return true;
+            }
+            // DeSmuME (Nintendo DS fallback) options
+            if (strcmp(var->key, "desmume_pointer_type") == 0) {
+                var->value = "touch";
+                return true;
+            }
+            if (strcmp(var->key, "desmume_screens_layout") == 0) {
+                var->value = desmume_layout_str(g_nds_layout_mode.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "desmume_screens_gap") == 0) {
+                var->value = nds_gap_str(g_nds_screen_gap.load(std::memory_order_relaxed));
+                return true;
+            }
+            if (strcmp(var->key, "desmume_firmware_language") == 0) {
+                var->value = "English";
+                return true;
+            }
+            if (strcmp(var->key, "desmume_use_external_bios") == 0) {
+                var->value = g_nds_has_external_bios.load(std::memory_order_relaxed) ? "enabled" : "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "desmume_cpu_mode") == 0) {
+                var->value = "jit";
+                return true;
+            }
+            if (strcmp(var->key, "desmume_num_cores") == 0) {
+                var->value = "2";
+                return true;
+            }
+            if (strcmp(var->key, "desmume_internal_resolution") == 0) {
+                const int qm = g_video_quality_mode.load(std::memory_order_relaxed);
+                var->value = (qm >= 2) ? "512x384" : "256x192";
                 return true;
             }
             // Flycast (Dreamcast / Naomi / Atomiswave) options
@@ -2002,9 +2147,22 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
     }
 
     const bool isPlayCore = (cp.find("play_libretro") != std::string::npos);
+    const bool isNdsCore = (cp.find("melonds") != std::string::npos || cp.find("desmume") != std::string::npos);
     g_is_genesis_core = (cp.find("genesis_plus_gx") != std::string::npos);
     g_is_psp_core = (cp.find("ppsspp") != std::string::npos);
+    g_is_nds_core.store(isNdsCore, std::memory_order_release);
     g_is_play_ps2_core.store(isPlayCore, std::memory_order_release);
+    g_pointer_pressed.store(false, std::memory_order_relaxed);
+    g_nds_mic_blow.store(false, std::memory_order_relaxed);
+    g_nds_lid_closed.store(false, std::memory_order_relaxed);
+    if (isNdsCore && !g_system_directory.empty()) {
+        struct stat stBios{};
+        const std::string p1 = g_system_directory + "/bios7.bin";
+        const std::string p2 = g_system_directory + "/melonDS/bios7.bin";
+        g_nds_has_external_bios.store(stat(p1.c_str(), &stBios) == 0 || stat(p2.c_str(), &stBios) == 0, std::memory_order_relaxed);
+    } else {
+        g_nds_has_external_bios.store(false, std::memory_order_relaxed);
+    }
     g_core_fatal_error.store(false, std::memory_order_release);
     g_core_init_exception.store(false, std::memory_order_release);
     g_play_frames_since_reset.store(0, std::memory_order_relaxed);
@@ -2059,6 +2217,7 @@ JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativ
 
     if (!initOk) {
         g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_is_nds_core.store(false, std::memory_order_release);
         g_core_init_exception.store(true, std::memory_order_release);
         g_is_genesis_core = false;
         g_is_psp_core = false;
@@ -2248,7 +2407,11 @@ JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeUnl
         g_core_initialized = false;
         g_is_genesis_core = false;
         g_is_psp_core = false;
+        g_is_nds_core.store(false, std::memory_order_release);
         g_is_play_ps2_core.store(false, std::memory_order_release);
+        g_pointer_pressed.store(false, std::memory_order_relaxed);
+        g_nds_mic_blow.store(false, std::memory_order_relaxed);
+        g_nds_lid_closed.store(false, std::memory_order_relaxed);
         g_core_fatal_error.store(false, std::memory_order_release);
         g_play_frames_since_reset.store(0, std::memory_order_relaxed);
         g_core_fps.store(60.0, std::memory_order_relaxed);
@@ -2471,6 +2634,61 @@ JNIEXPORT jdouble JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_native
 
 JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetFillScreenMode(JNIEnv *, jobject, jboolean fill) {
     g_fill_screen_mode.store(fill == JNI_TRUE, std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetPointer(
+        JNIEnv *, jobject, jfloat norm_x, jfloat norm_y, jboolean pressed) {
+    if (pressed != JNI_TRUE) {
+        g_pointer_pressed.store(false, std::memory_order_relaxed);
+        return;
+    }
+    float nx = norm_x;
+    float ny = norm_y;
+    if (g_last_render_is_hw.load(std::memory_order_relaxed)) {
+        const int sw = g_last_hw_surf_w.load(std::memory_order_relaxed);
+        const int sh = g_last_hw_surf_h.load(std::memory_order_relaxed);
+        const int dx = g_last_hw_dst_x.load(std::memory_order_relaxed);
+        const int dy = g_last_hw_dst_y.load(std::memory_order_relaxed);
+        const int dw = g_last_hw_dst_w.load(std::memory_order_relaxed);
+        const int dh = g_last_hw_dst_h.load(std::memory_order_relaxed);
+        if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
+            const float px = nx * static_cast<float>(sw);
+            // Android touch Y is top-down; GL viewport dstY is bottom-up
+            const float pyBottomUp = (1.0f - ny) * static_cast<float>(sh);
+            nx = (px - static_cast<float>(dx)) / static_cast<float>(dw);
+            ny = 1.0f - ((pyBottomUp - static_cast<float>(dy)) / static_cast<float>(dh));
+        }
+    }
+    if (nx < 0.0f) nx = 0.0f;
+    if (nx > 1.0f) nx = 1.0f;
+    if (ny < 0.0f) ny = 0.0f;
+    if (ny > 1.0f) ny = 1.0f;
+    const int16_t lx = static_cast<int16_t>(std::lround((nx * 2.0f - 1.0f) * 32767.0f));
+    const int16_t ly = static_cast<int16_t>(std::lround((ny * 2.0f - 1.0f) * 32767.0f));
+    g_pointer_x.store(lx, std::memory_order_relaxed);
+    g_pointer_y.store(ly, std::memory_order_relaxed);
+    g_pointer_pressed.store(true, std::memory_order_relaxed);
+}
+
+JNIEXPORT void JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeSetNdsOptions(
+        JNIEnv *, jobject, jint layout_mode, jint screen_gap, jint console_mode, jboolean mic_blow, jboolean lid_closed) {
+    int lm = layout_mode;
+    if (lm < 0) lm = 0;
+    if (lm > 7) lm = 7;
+    int sg = screen_gap;
+    if (sg < 0) sg = 0;
+    if (sg > 90) sg = 90;
+    const int cm = (console_mode == 1) ? 1 : 0;
+    g_nds_layout_mode.store(lm, std::memory_order_release);
+    g_nds_screen_gap.store(sg, std::memory_order_release);
+    g_nds_console_mode.store(cm, std::memory_order_release);
+    g_nds_mic_blow.store(mic_blow == JNI_TRUE, std::memory_order_release);
+    g_nds_lid_closed.store(lid_closed == JNI_TRUE, std::memory_order_release);
+    g_core_vars_updated.store(true, std::memory_order_release);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_almahala_netplay_core_NativeCoreBridge_nativeIsNdsCore(JNIEnv *, jobject) {
+    return g_is_nds_core.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

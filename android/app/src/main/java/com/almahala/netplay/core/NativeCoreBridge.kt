@@ -49,6 +49,9 @@ fun isAvailable(): Boolean = libraryLoaded
     external fun nativeSetPspOptions(resScale: Int, frameSkip: Int, aniso: Int, texScale: Int)
     external fun nativeGetCoreFps(): Double
     external fun nativeSetFillScreenMode(fill: Boolean)
+    external fun nativeSetPointer(normX: Float, normY: Float, pressed: Boolean)
+    external fun nativeSetNdsOptions(layoutMode: Int, screenGap: Int, consoleMode: Int, micBlow: Boolean, lidClosed: Boolean)
+    external fun nativeIsNdsCore(): Boolean
 fun safeSetDirectories(systemPath: String, savePath: String): Boolean =
         if (ensureLoaded()) runCatching { nativeSetDirectories(systemPath, savePath) }.getOrElse {
             Log.e(TAG, "nativeSetDirectories failed", it); false
@@ -150,4 +153,31 @@ fun safeReadAudio(outBuffer: ShortArray, maxSamples: Int): Int =
         if (libraryLoaded) runCatching { nativeSetFillScreenMode(fill) }
             .onFailure { Log.e(TAG, "nativeSetFillScreenMode failed", it) }
     }
+    fun safeSetPointer(normX: Float, normY: Float, pressed: Boolean) {
+        if (libraryLoaded) runCatching {
+            nativeSetPointer(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f), pressed)
+        }.onFailure { Log.e(TAG, "nativeSetPointer failed", it) }
+    }
+    fun safeResetPointer() {
+        if (libraryLoaded) runCatching { nativeSetPointer(0f, 0f, false) }
+    }
+    fun safeSetNdsOptions(
+        layoutMode: Int,
+        screenGap: Int = 0,
+        consoleMode: Int = 0,
+        micBlow: Boolean = false,
+        lidClosed: Boolean = false
+    ) {
+        if (ensureLoaded()) runCatching {
+            nativeSetNdsOptions(
+                layoutMode.coerceIn(0, 7),
+                screenGap.coerceIn(0, 90),
+                if (consoleMode == 1) 1 else 0,
+                micBlow,
+                lidClosed
+            )
+        }.onFailure { Log.e(TAG, "nativeSetNdsOptions failed", it) }
+    }
+    fun safeIsNdsCore(): Boolean =
+        if (libraryLoaded) runCatching { nativeIsNdsCore() }.getOrDefault(false) else false
 }

@@ -597,6 +597,21 @@ private fun selectSupportedAbi(): String {
                     return false
                 }
             }
+            "nds" -> when (ext) {
+                "zip" -> resolvePlayableDiscPathFromZip(
+                    file,
+                    priorityExts = listOf("nds", "dsi", "ids"),
+                    onStatus = onStatus
+                ) ?: run {
+                    if (lastUserError.isBlank()) lastUserError = "لم يتم العثور على ملف لعبة Nintendo DS صالح (.nds / .dsi / .ids) داخل الأرشيف المضغوط"
+                    return false
+                }
+                "nds", "dsi", "ids" -> file.absolutePath
+                else -> {
+                    lastUserError = "صيغة Nintendo DS غير مدعومة: .$ext (المدعوم: NDS, DSi, IDS, ZIP)"
+                    return false
+                }
+            }
             else -> file.absolutePath
         }
 
@@ -949,13 +964,45 @@ private fun selectSupportedAbi(): String {
                 File(systemDir, "dc").mkdirs()
             }
             "nds", "ds", "nds_desmume" -> {
-                File(systemDir, "melonDS").mkdirs()
+                val melonDir = File(systemDir, "melonDS").apply { mkdirs() }
+                // Mirror optional DS / DSi BIOS & firmware files between system/ and system/melonDS/
+                // so both melonDS and DeSmuME find them automatically regardless of upload path.
+                val ndsBiosNames = listOf(
+                    "bios7.bin", "bios9.bin", "firmware.bin",
+                    "dsi_bios7.bin", "dsi_bios9.bin", "dsi_firmware.bin", "dsi_nand.bin"
+                )
+                for (name in ndsBiosNames) {
+                    val rootFile = File(systemDir, name)
+                    val subFile = File(melonDir, name)
+                    runCatching {
+                        if (rootFile.isFile && rootFile.length() > 0L && (!subFile.isFile || subFile.length() == 0L)) {
+                            rootFile.copyTo(subFile, overwrite = true)
+                        } else if (subFile.isFile && subFile.length() > 0L && (!rootFile.isFile || rootFile.length() == 0L)) {
+                            subFile.copyTo(rootFile, overwrite = true)
+                        }
+                    }
+                }
             }
             "psp" -> {
                 ensurePpssppAssets(systemDir, onStatus)
                 writeManagedPpssppIni(context, saveDir, systemDir)
             }
         }
+    }
+
+    fun hasNdsBios(ctx: Context = context): Boolean {
+        val sys = File(ctx.filesDir, "system")
+        val melon = File(sys, "melonDS")
+        return (File(sys, "bios7.bin").isFile || File(melon, "bios7.bin").isFile) &&
+            (File(sys, "bios9.bin").isFile || File(melon, "bios9.bin").isFile)
+    }
+
+    fun hasDsiBios(ctx: Context = context): Boolean {
+        val sys = File(ctx.filesDir, "system")
+        val melon = File(sys, "melonDS")
+        return (File(sys, "dsi_bios7.bin").isFile || File(melon, "dsi_bios7.bin").isFile) &&
+            (File(sys, "dsi_bios9.bin").isFile || File(melon, "dsi_bios9.bin").isFile) &&
+            (File(sys, "dsi_nand.bin").isFile || File(melon, "dsi_nand.bin").isFile)
     }
 
     /**

@@ -37,10 +37,18 @@
         <package android:name="com.android.chrome" />
         <package android:name="xyz.aethersx2.android" />
         <package android:name="com.virtualapplications.play" />
+        <package android:name="com.v2ray.ang" />
+        <package android:name="app.hiddify.com" />
+        <package android:name="moe.nb4a" />
+        <package android:name="dev.hexasoftware.v2box" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <category android:name="android.intent.category.BROWSABLE" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="vless" />
         </intent>
     </queries>
 

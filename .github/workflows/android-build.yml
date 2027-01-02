@@ -148,6 +148,11 @@ jobs:
             exit 1
           fi
 
+          echo "=== Nintendo DS (melonDS) Bundled Core Verification ==="
+          unzip -Z1 "$MODERN_APK" | grep -qx 'assets/cores/arm64-v8a/melonds_libretro_android.so.zip' || { echo "ERROR: Modern APK missing arm64-v8a melonDS NDS core!"; exit 1; }
+          unzip -Z1 "$LEGACY_APK" | grep -qx 'assets/cores/armeabi-v7a/melonds_libretro_android.so.zip' || { echo "ERROR: Legacy APK missing armeabi-v7a melonDS NDS core!"; exit 1; }
+          echo "Verified melonDS NDS cores in both Modern and Legacy APKs."
+
           if [ -x "$APKSIGNER" ]; then
             echo "=== Modern Signature ==="
             MODERN_SIG=$("$APKSIGNER" verify --verbose "$MODERN_APK")

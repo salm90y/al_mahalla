@@ -1,5 +1,6 @@
 package com.almahala.admin.ui.compose
 
+import android.content.Context
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -91,9 +92,13 @@ import com.almahala.admin.model.R2MediaFile
 import com.almahala.admin.model.formatByteSize
 import com.almahala.admin.model.formatTimestampArabic
 import com.almahala.admin.network.AdminApiClient
+import com.almahala.admin.network.AdminVlessHelper
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Speed
@@ -126,6 +131,7 @@ fun AdminDashboardRoot(
     var categorizedContent by remember { mutableStateOf(AdminCategorizedContent()) }
     var appUpdates by remember { mutableStateOf<List<AppUpdateRelease>>(emptyList()) }
     var browserProxies by remember { mutableStateOf<List<AdminBrowserProxyItem>>(emptyList()) }
+    var proxyTabInitialFilter by remember { mutableStateOf("all") } // "all" | "vless" | "classic"
     var contentFilterUser by remember { mutableStateOf<AdminUser?>(null) }
     var isLoadingContent by remember { mutableStateOf(false) }
     var syncEpoch by remember { mutableIntStateOf(0) }
@@ -515,10 +521,19 @@ fun AdminDashboardRoot(
                         manager = currentManager,
                         stats = stats,
                         activeProxy = browserProxies.firstOrNull { it.isActive },
+                        vlessCount = browserProxies.count { it.type == "vless" && it.isEnabled },
+                        activeVless = browserProxies.firstOrNull { it.type == "vless" && it.isActive },
                         isDark = isDark,
                         onToggleTheme = onToggleTheme,
                         onOpenAppUpdates = { selectedTab = 5 },
-                        onOpenProxyManager = { selectedTab = 8 },
+                        onOpenProxyManager = {
+                            proxyTabInitialFilter = "all"
+                            selectedTab = 8
+                        },
+                        onOpenV2RayManager = {
+                            proxyTabInitialFilter = "vless"
+                            selectedTab = 8
+                        },
                         onOpenPs1Games = { selectedTab = 9 },
                         onRefresh = { refreshAllData() },
                         onSignOut = onSignOut
@@ -535,6 +550,7 @@ fun AdminDashboardRoot(
                     )
                     8 -> AdminProxyManagerTab(
                         proxies = browserProxies,
+                        initialFilter = proxyTabInitialFilter,
                         isDark = isDark,
                         onProxiesChanged = { updatedList -> browserProxies = updatedList },
                         onBack = { selectedTab = 4 }
@@ -2606,10 +2622,13 @@ private fun SystemSettingsTab(
     manager: AdminUser,
     stats: AdminStats?,
     activeProxy: AdminBrowserProxyItem?,
+    vlessCount: Int,
+    activeVless: AdminBrowserProxyItem?,
     isDark: Boolean,
     onToggleTheme: (Boolean) -> Unit,
     onOpenAppUpdates: () -> Unit,
     onOpenProxyManager: () -> Unit,
+    onOpenV2RayManager: () -> Unit,
     onOpenPs1Games: () -> Unit,
     onRefresh: () -> Unit,
     onSignOut: () -> Unit
@@ -2706,6 +2725,61 @@ private fun SystemSettingsTab(
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = panel,
+                border = BorderStroke(1.dp, if (activeVless != null || vlessCount > 0) Color(0xFF06B6D4).copy(alpha = 0.7f) else border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenV2RayManager() }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Bolt, contentDescription = null, tint = Color(0xFF06B6D4))
+                        Column {
+                            Text("توراي (V2Ray / VLESS)", fontSize = 14.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
+                            Text(
+                                text = when {
+                                    activeVless != null -> "نشط: ${activeVless.label.ifBlank { activeVless.sni.ifBlank { activeVless.host } }} • ${activeVless.host}:${activeVless.port}"
+                                    vlessCount > 0 -> "$vlessCount عقدة مفعّلة — اضغط للإدارة والتشغيل"
+                                    else -> "إضافة وتشغيل روابط vless:// مع دعم تعدد العقد والتبديل"
+                                },
+                                fontSize = 11.sp,
+                                fontFamily = TajawalFontFamily,
+                                color = if (activeVless != null) Color(0xFF06B6D4) else textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color(0xFF06B6D4).copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = if (vlessCount > 0) "$vlessCount عقدة" else "VLESS",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = TajawalFontFamily,
+                            color = Color(0xFF06B6D4),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = panel,
                 border = BorderStroke(1.dp, if (activeProxy != null) CommandCyan.copy(alpha = 0.65f) else border),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2730,7 +2804,7 @@ private fun SystemSettingsTab(
                                 text = if (activeProxy != null) {
                                     "مفعل: ${activeProxy.type.uppercase()} • ${if (activeProxy.type == "vps") activeProxy.vpsUrl else "${activeProxy.host}:${activeProxy.port}"}"
                                 } else {
-                                    "إضافة وتفعيل بروكسي SOCKS5 / HTTP / VPS للمتصفح"
+                                    "إضافة وتفعيل بروكسي VLESS / SOCKS5 / HTTP / VPS للمتصفح"
                                 },
                                 fontSize = 11.sp,
                                 fontFamily = TajawalFontFamily,
@@ -2994,6 +3068,7 @@ private fun ServerHealthRow(
 @Composable
 private fun AdminProxyManagerTab(
     proxies: List<AdminBrowserProxyItem>,
+    initialFilter: String = "all", // "all" | "vless" | "classic"
     isDark: Boolean,
     onProxiesChanged: (List<AdminBrowserProxyItem>) -> Unit,
     onBack: () -> Unit
@@ -3006,20 +3081,79 @@ private fun AdminProxyManagerTab(
     val textPrimary = if (isDark) ConsoleTextPrimaryDark else ConsoleTextPrimaryLight
     val textMuted = if (isDark) ConsoleTextMutedDark else ConsoleTextMutedLight
     val primaryAccent = if (isDark) CommandEmerald else CommandEmeraldDark
+    val vlessAccent = Color(0xFF06B6D4)
 
+    var activeFilter by remember(initialFilter) { mutableStateOf(initialFilter) }
     var isBusy by remember { mutableStateOf(false) }
     var editingId by remember { mutableStateOf<String?>(null) }
-    var selectedType by remember { mutableStateOf("socks5") } // socks5 | http | https | vps
+    var selectedType by remember(initialFilter) { mutableStateOf(if (initialFilter == "vless") "vless" else "socks5") } // vless | socks5 | http | https | vps
     var hostInput by remember { mutableStateOf("") }
-    var portInput by remember { mutableStateOf("1080") }
+    var portInput by remember { mutableStateOf(if (initialFilter == "vless") "443" else "1080") }
     var usernameInput by remember { mutableStateOf("") }
     var passwordInput by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var vpsUrlInput by remember { mutableStateOf("") }
     var labelInput by remember { mutableStateOf("") }
     var quickLinkInput by remember { mutableStateOf("") }
+
+    // VLESS-specific form state
+    var vlessUuidInput by remember { mutableStateOf("") }
+    var vlessNetworkInput by remember { mutableStateOf("ws") }
+    var vlessSecurityInput by remember { mutableStateOf("tls") }
+    var vlessSniInput by remember { mutableStateOf("") }
+    var vlessWsHostInput by remember { mutableStateOf("") }
+    var vlessWsPathInput by remember { mutableStateOf("/") }
+    var vlessEncryptionInput by remember { mutableStateOf("none") }
+    var vlessFlowInput by remember { mutableStateOf("") }
+    var vlessFingerprintInput by remember { mutableStateOf("") }
+    var vlessPublicKeyInput by remember { mutableStateOf("") }
+    var vlessShortIdInput by remember { mutableStateOf("") }
+    var vlessAlpnInput by remember { mutableStateOf("") }
+    var showUuidInput by remember { mutableStateOf(false) }
+    var revealedUuidIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
     var localTestStatusMap by remember { mutableStateOf<Map<String, Pair<Boolean, String>>>(emptyMap()) }
     var testingProxyId by remember { mutableStateOf<String?>(null) }
+
+    val vlessPrefs = remember { context.getSharedPreferences(AdminVlessHelper.PRESET_IMPORT_PREF, Context.MODE_PRIVATE) }
+
+    fun importPresetVlessIfNeeded(existingList: List<AdminBrowserProxyItem>) {
+        val alreadyImported = vlessPrefs.getBoolean(AdminVlessHelper.KEY_PRESET_IMPORTED_V1, false)
+        val hasPresetAlready = existingList.any {
+            it.type == "vless" &&
+                it.host == "104.18.26.180" &&
+                it.port == 443 &&
+                it.uuid.equals("0ecb6cfa-6f4a-44c1-8da5-5d81bfdffb49", ignoreCase = true)
+        }
+        if (hasPresetAlready) {
+            if (!alreadyImported) vlessPrefs.edit().putBoolean(AdminVlessHelper.KEY_PRESET_IMPORTED_V1, true).apply()
+            return
+        }
+        if (alreadyImported) return
+
+        vlessPrefs.edit().putBoolean(AdminVlessHelper.KEY_PRESET_IMPORTED_V1, true).apply()
+        AdminApiClient.saveBrowserProxy(
+            context = context,
+            type = "vless",
+            host = "",
+            port = 0,
+            username = "",
+            password = "",
+            vpsUrl = "",
+            label = "ahmed1986y",
+            proxyLink = AdminVlessHelper.PRESET_VLESS_URI,
+            activate = existingList.none { it.isActive },
+            isEnabled = true
+        ) { ok, list, err ->
+            if (ok) {
+                onProxiesChanged(list)
+                Toast.makeText(context, "تمت إضافة عقدة توراي: ahmed1986y", Toast.LENGTH_SHORT).show()
+            } else if (!err.isNullOrBlank()) {
+                // Allow retry on next open if network failed
+                vlessPrefs.edit().putBoolean(AdminVlessHelper.KEY_PRESET_IMPORTED_V1, false).apply()
+            }
+        }
+    }
 
     fun reloadList() {
         isBusy = true
@@ -3027,6 +3161,7 @@ private fun AdminProxyManagerTab(
             isBusy = false
             if (ok) {
                 onProxiesChanged(list)
+                importPresetVlessIfNeeded(list)
             } else if (!err.isNullOrBlank()) {
                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
             }
@@ -3039,14 +3174,26 @@ private fun AdminProxyManagerTab(
 
     fun resetForm() {
         editingId = null
-        selectedType = "socks5"
+        selectedType = if (activeFilter == "vless") "vless" else "socks5"
         hostInput = ""
-        portInput = "1080"
+        portInput = if (selectedType == "vless") "443" else "1080"
         usernameInput = ""
         passwordInput = ""
         vpsUrlInput = ""
         labelInput = ""
         quickLinkInput = ""
+        vlessUuidInput = ""
+        vlessNetworkInput = "ws"
+        vlessSecurityInput = "tls"
+        vlessSniInput = ""
+        vlessWsHostInput = ""
+        vlessWsPathInput = "/"
+        vlessEncryptionInput = "none"
+        vlessFlowInput = ""
+        vlessFingerprintInput = ""
+        vlessPublicKeyInput = ""
+        vlessShortIdInput = ""
+        vlessAlpnInput = ""
     }
 
     fun parseQuickLinkToFields(rawLink: String): Boolean {
@@ -3054,6 +3201,26 @@ private fun AdminProxyManagerTab(
         if (raw.isEmpty()) return false
         return try {
             when {
+                raw.startsWith("vless://", ignoreCase = true) -> {
+                    val parsed = AdminVlessHelper.parseVlessUri(raw) ?: return false
+                    selectedType = "vless"
+                    vlessUuidInput = parsed.uuid
+                    hostInput = parsed.host
+                    portInput = parsed.port.toString()
+                    vlessNetworkInput = parsed.network
+                    vlessSecurityInput = parsed.security
+                    vlessEncryptionInput = parsed.encryption
+                    vlessSniInput = parsed.sni
+                    vlessWsHostInput = parsed.wsHost
+                    vlessWsPathInput = parsed.wsPath
+                    vlessFlowInput = parsed.flow
+                    vlessFingerprintInput = parsed.fingerprint
+                    vlessPublicKeyInput = parsed.publicKey
+                    vlessShortIdInput = parsed.shortId
+                    vlessAlpnInput = parsed.alpn
+                    labelInput = parsed.label
+                    true
+                }
                 raw.startsWith("tg://", ignoreCase = true) ||
                     raw.contains("t.me/", ignoreCase = true) ||
                     raw.contains("telegram.me/", ignoreCase = true) -> {
@@ -3065,7 +3232,7 @@ private fun AdminProxyManagerTab(
                     if (secret.isNotBlank() && !normalized.contains("/socks", ignoreCase = true)) {
                         Toast.makeText(
                             context,
-                            "هذا رابط MTProto خاص بتطبيق تيليجرام فقط (لا يدعم متصفح الويب) — استخدم رابط SOCKS5 (tg://socks) أو HTTP/HTTPS",
+                            "هذا رابط MTProto خاص بتطبيق تيليجرام فقط (لا يدعم متصفح الويب) — استخدم رابط vless:// أو SOCKS5 أو HTTP/HTTPS",
                             Toast.LENGTH_LONG
                         ).show()
                         return false
@@ -3139,6 +3306,15 @@ private fun AdminProxyManagerTab(
     }
 
     val activeProxy = proxies.firstOrNull { it.isActive }
+    val vlessOnlyCount = proxies.count { it.type == "vless" }
+    val classicOnlyCount = proxies.count { it.type != "vless" }
+    val filteredProxies = remember(proxies, activeFilter) {
+        when (activeFilter) {
+            "vless" -> proxies.filter { it.type == "vless" }
+            "classic" -> proxies.filter { it.type != "vless" }
+            else -> proxies
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -3160,14 +3336,14 @@ private fun AdminProxyManagerTab(
                     }
                     Column {
                         Text(
-                            text = "إعدادات البروكسي (نظام تيليجرام)",
+                            text = if (activeFilter == "vless") "إدارة توراي (V2Ray / VLESS)" else "البروكسي وتوراي (V2Ray)",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = TajawalFontFamily,
                             color = textPrimary
                         )
                         Text(
-                            text = "يرتبط مباشرة بزر الدرع في متصفح غرفة M3U",
+                            text = "يرتبط مباشرة بزر توراي والدرع في متصفح غرفة M3U",
                             fontSize = 11.sp,
                             fontFamily = TajawalFontFamily,
                             color = textMuted
@@ -3180,12 +3356,60 @@ private fun AdminProxyManagerTab(
             }
         }
 
-        // Master Telegram-style Toggle Card
+        // Section Filter Tabs: All / توراي (VLESS) / البروكسي التقليدي
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    Triple("all", "الكل (${proxies.size})", primaryAccent),
+                    Triple("vless", "توراي ($vlessOnlyCount)", vlessAccent),
+                    Triple("classic", "بروكسي ($classicOnlyCount)", CommandCyan)
+                ).forEach { (key, title, accent) ->
+                    val sel = activeFilter == key
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (sel) accent.copy(alpha = 0.18f) else panel,
+                        border = BorderStroke(1.dp, if (sel) accent else border),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                activeFilter = key
+                                if (key == "vless" && editingId == null) {
+                                    selectedType = "vless"
+                                    if (portInput == "1080" || portInput == "8080") portInput = "443"
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = title,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (sel) FontWeight.ExtraBold else FontWeight.SemiBold,
+                            fontFamily = TajawalFontFamily,
+                            color = if (sel) accent else textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(vertical = 9.dp, horizontal = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Master Active Toggle Card
         item {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = panel,
-                border = BorderStroke(1.dp, if (activeProxy != null) primaryAccent.copy(alpha = 0.6f) else border),
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        activeProxy?.type == "vless" -> vlessAccent.copy(alpha = 0.7f)
+                        activeProxy != null -> primaryAccent.copy(alpha = 0.6f)
+                        else -> border
+                    }
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -3201,13 +3425,17 @@ private fun AdminProxyManagerTab(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Shield,
+                            imageVector = if (activeProxy?.type == "vless") Icons.Default.Bolt else Icons.Default.Shield,
                             contentDescription = null,
-                            tint = if (activeProxy != null) primaryAccent else textMuted
+                            tint = when {
+                                activeProxy?.type == "vless" -> vlessAccent
+                                activeProxy != null -> primaryAccent
+                                else -> textMuted
+                            }
                         )
                         Column {
                             Text(
-                                text = "استخدام البروكسي",
+                                text = "النفق النشط لمتصفح M3U",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
@@ -3215,13 +3443,17 @@ private fun AdminProxyManagerTab(
                             )
                             Text(
                                 text = if (activeProxy != null) {
-                                    "${activeProxy.type.uppercase()} • ${if (activeProxy.type == "vps") activeProxy.vpsUrl else "${activeProxy.host}:${activeProxy.port}"}"
+                                    when (activeProxy.type) {
+                                        "vps" -> "VPS • ${activeProxy.vpsUrl}"
+                                        "vless" -> "VLESS • ${activeProxy.label.ifBlank { activeProxy.sni.ifBlank { activeProxy.host } }} (${activeProxy.host}:${activeProxy.port})"
+                                        else -> "${activeProxy.type.uppercase()} • ${activeProxy.host}:${activeProxy.port}"
+                                    }
                                 } else {
-                                    "متوقف — اختر أو أضف بروكسي بالأسفل"
+                                    "متوقف — اختر أو فعّل عقدة توراي أو بروكسي بالأسفل"
                                 },
                                 fontSize = 11.sp,
                                 fontFamily = TajawalFontFamily,
-                                color = if (activeProxy != null) primaryAccent else textMuted,
+                                color = if (activeProxy?.type == "vless") vlessAccent else if (activeProxy != null) primaryAccent else textMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -3229,11 +3461,16 @@ private fun AdminProxyManagerTab(
                     }
                     Switch(
                         checked = activeProxy != null,
-                        enabled = !isBusy && proxies.isNotEmpty(),
+                        enabled = !isBusy && proxies.any { it.isEnabled },
                         onCheckedChange = { wantOn ->
-                            val targetId = if (wantOn) (proxies.firstOrNull()?.id.orEmpty()) else (activeProxy?.id.orEmpty())
+                            val targetId = if (wantOn) {
+                                (proxies.firstOrNull { it.isEnabled && (activeFilter != "vless" || it.type == "vless") }
+                                    ?: proxies.firstOrNull { it.isEnabled })?.id.orEmpty()
+                            } else {
+                                activeProxy?.id.orEmpty()
+                            }
                             if (targetId.isBlank()) {
-                                Toast.makeText(context, "أضف بروكسي أولاً", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "أضف أو فعّل عقدة أولاً", Toast.LENGTH_SHORT).show()
                                 return@Switch
                             }
                             isBusy = true
@@ -3241,7 +3478,7 @@ private fun AdminProxyManagerTab(
                                 isBusy = false
                                 if (ok) {
                                     onProxiesChanged(list)
-                                    Toast.makeText(context, if (wantOn) "تم تفعيل البروكسي للمتصفح" else "تم إيقاف البروكسي", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, if (wantOn) "تم تفعيل النفق للمتصفح" else "تم إيقاف النفق", Toast.LENGTH_SHORT).show()
                                 } else if (!err.isNullOrBlank()) {
                                     Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                                 }
@@ -3252,19 +3489,19 @@ private fun AdminProxyManagerTab(
             }
         }
 
-        // Quick Telegram / URI Paste Card
+        // Quick Paste Card (vless:// / tg://socks / socks5:// / http:// / https://)
         item {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = panel,
-                border = BorderStroke(1.dp, border),
+                border = BorderStroke(1.dp, vlessAccent.copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Default.Link, contentDescription = null, tint = CommandCyan, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Link, contentDescription = null, tint = vlessAccent, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "لصق رابط بروكسي سريع (تيليجرام / SOCKS5 / HTTP)",
+                            text = "لصق سريع (vless:// توراي / تيليجرام / SOCKS5 / HTTP)",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = TajawalFontFamily,
@@ -3276,20 +3513,55 @@ private fun AdminProxyManagerTab(
                             value = quickLinkInput,
                             onValueChange = { quickLinkInput = it },
                             placeholder = {
-                                Text("tg://socks?server=...&port=... أو socks5://user:pass@ip:port", fontSize = 11.sp)
+                                Text("vless://uuid@ip:443?type=ws&security=tls&sni=...#name", fontSize = 11.sp)
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                    // Instant preview badge if valid vless:// pasted
+                    val liveVlessPreview = remember(quickLinkInput) { AdminVlessHelper.parseVlessUri(quickLinkInput) }
+                    if (liveVlessPreview != null) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = vlessAccent.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, vlessAccent.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "تم التعرف على عقدة توراي: ${liveVlessPreview.label}",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = vlessAccent
+                                )
+                                Text(
+                                    text = "${liveVlessPreview.network.uppercase()} • ${liveVlessPreview.security.uppercase()} • ${liveVlessPreview.host}:${liveVlessPreview.port} • SNI: ${liveVlessPreview.sni.ifBlank { "-" }}",
+                                    fontSize = 10.5.sp,
+                                    color = textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Path: ${liveVlessPreview.wsPath} • UUID: ${AdminVlessHelper.maskUuid(liveVlessPreview.uuid)}",
+                                    fontSize = 10.sp,
+                                    color = textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = {
                                 val parsedOk = parseQuickLinkToFields(quickLinkInput)
                                 if (parsedOk) {
-                                    Toast.makeText(context, "تم استخراج البيانات في النموذج", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "تم استخراج البيانات في النموذج بنجاح", Toast.LENGTH_SHORT).show()
                                 } else if (!quickLinkInput.contains("secret=", ignoreCase = true)) {
-                                    Toast.makeText(context, "صيغة الرابط غير معروفة", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "صيغة الرابط غير معروفة أو ناقصة", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             enabled = quickLinkInput.isNotBlank() && !isBusy,
@@ -3311,20 +3583,21 @@ private fun AdminProxyManagerTab(
                                     vpsUrl = "",
                                     label = labelInput.trim(),
                                     proxyLink = quickLinkInput.trim(),
-                                    activate = true
+                                    activate = true,
+                                    isEnabled = true
                                 ) { ok, list, err ->
                                     isBusy = false
                                     if (ok) {
                                         onProxiesChanged(list)
                                         quickLinkInput = ""
-                                        Toast.makeText(context, "تم إضافة البروكسي وتفعيله ✅", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, "تمت إضافة العقدة وتفعيلها", Toast.LENGTH_SHORT).show()
                                     } else {
                                         Toast.makeText(context, err ?: "فشل حفظ الرابط", Toast.LENGTH_LONG).show()
                                     }
                                 }
                             },
                             enabled = quickLinkInput.isNotBlank() && !isBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = CommandCyan, contentColor = Color.Black),
+                            colors = ButtonDefaults.buttonColors(containerColor = vlessAccent, contentColor = Color.Black),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -3335,12 +3608,12 @@ private fun AdminProxyManagerTab(
             }
         }
 
-        // Manual Telegram-Style Add / Edit Form
+        // Manual Add / Edit Form (VLESS / SOCKS5 / HTTP / HTTPS / VPS)
         item {
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = panel,
-                border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.4f)),
+                border = BorderStroke(1.dp, (if (selectedType == "vless") vlessAccent else primaryAccent).copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -3350,9 +3623,19 @@ private fun AdminProxyManagerTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(Icons.Default.Add, contentDescription = null, tint = primaryAccent, modifier = Modifier.size(18.dp))
+                            Icon(
+                                if (selectedType == "vless") Icons.Default.Bolt else Icons.Default.Add,
+                                contentDescription = null,
+                                tint = if (selectedType == "vless") vlessAccent else primaryAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Text(
-                                text = if (editingId != null) "تعديل البروكسي" else "إضافة بروكسي جديد",
+                                text = when {
+                                    editingId != null && selectedType == "vless" -> "تعديل عقدة توراي (VLESS)"
+                                    editingId != null -> "تعديل البروكسي"
+                                    selectedType == "vless" -> "إضافة عقدة توراي جديدة (VLESS)"
+                                    else -> "إضافة بروكسي جديد"
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = TajawalFontFamily,
@@ -3366,32 +3649,37 @@ private fun AdminProxyManagerTab(
                         }
                     }
 
-                    // Protocol Selection Chips (Telegram style: SOCKS5 / HTTP / HTTPS / VPS)
+                    // Protocol Selection Chips (VLESS / SOCKS5 / HTTP / HTTPS / VPS)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        listOf("socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS", "vps" to "VPS").forEach { (protoKey, protoLabel) ->
+                        listOf("vless" to "VLESS", "socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS", "vps" to "VPS").forEach { (protoKey, protoLabel) ->
                             val isSel = selectedType == protoKey
+                            val chipAccent = if (protoKey == "vless") vlessAccent else primaryAccent
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (isSel) primaryAccent.copy(alpha = 0.18f) else elevated,
-                                border = BorderStroke(1.dp, if (isSel) primaryAccent else border),
+                                color = if (isSel) chipAccent.copy(alpha = 0.2f) else elevated,
+                                border = BorderStroke(1.dp, if (isSel) chipAccent else border),
                                 modifier = Modifier
                                     .weight(1f)
                                     .clickable {
                                         selectedType = protoKey
-                                        if (portInput == "1080" && protoKey == "http") portInput = "8080"
-                                        else if (portInput == "8080" && protoKey == "socks5") portInput = "1080"
-                                        else if ((portInput == "1080" || portInput == "8080") && protoKey == "https") portInput = "443"
+                                        if (protoKey == "vless" || protoKey == "https") {
+                                            if (portInput == "1080" || portInput == "8080") portInput = "443"
+                                        } else if (protoKey == "http" && (portInput == "1080" || portInput == "443")) {
+                                            portInput = "8080"
+                                        } else if (protoKey == "socks5" && (portInput == "8080" || portInput == "443")) {
+                                            portInput = "1080"
+                                        }
                                     }
                             ) {
                                 Text(
                                     text = protoLabel,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontWeight = if (isSel) FontWeight.ExtraBold else FontWeight.Medium,
                                     fontFamily = TajawalFontFamily,
-                                    color = if (isSel) primaryAccent else textMuted,
+                                    color = if (isSel) chipAccent else textMuted,
                                     modifier = Modifier.padding(vertical = 8.dp),
                                     maxLines = 1
                                 )
@@ -3399,63 +3687,151 @@ private fun AdminProxyManagerTab(
                         }
                     }
 
-                    if (selectedType == "vps") {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            OutlinedTextField(
-                                value = vpsUrlInput,
-                                onValueChange = { vpsUrlInput = it },
-                                label = { Text("رابط خادم VPS (https://proxy.example.com)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    } else {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (selectedType) {
+                        "vless" -> {
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 OutlinedTextField(
-                                    value = hostInput,
-                                    onValueChange = { hostInput = it },
-                                    label = { Text("الخادم (Server / IP)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(2.2f)
-                                )
-                                OutlinedTextField(
-                                    value = portInput,
-                                    onValueChange = { txt -> if (txt.all { it.isDigit() } && txt.length <= 5) portInput = txt },
-                                    label = { Text("المنفذ (Port)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                OutlinedTextField(
-                                    value = usernameInput,
-                                    onValueChange = { usernameInput = it },
-                                    label = { Text("اسم المستخدم (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = passwordInput,
-                                    onValueChange = { passwordInput = it },
-                                    label = { Text("كلمة المرور (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
-                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    value = vlessUuidInput,
+                                    onValueChange = { vlessUuidInput = it.trim() },
+                                    label = { Text("UUID", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    visualTransformation = if (showUuidInput) VisualTransformation.None else PasswordVisualTransformation(),
                                     trailingIcon = {
-                                        IconButton(onClick = { showPassword = !showPassword }) {
+                                        IconButton(onClick = { showUuidInput = !showUuidInput }) {
                                             Icon(
-                                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                imageVector = if (showUuidInput) Icons.Default.VisibilityOff else Icons.Default.Visibility,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     },
                                     singleLine = true,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.fillMaxWidth()
                                 )
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = hostInput,
+                                        onValueChange = { hostInput = it.trim() },
+                                        label = { Text("الخادم (Address/IP)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(2.2f)
+                                    )
+                                    OutlinedTextField(
+                                        value = portInput,
+                                        onValueChange = { txt -> if (txt.all { it.isDigit() } && txt.length <= 5) portInput = txt },
+                                        label = { Text("المنفذ", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = vlessNetworkInput,
+                                        onValueChange = { vlessNetworkInput = it.trim().lowercase() },
+                                        label = { Text("النقل (ws/tcp/grpc)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = vlessSecurityInput,
+                                        onValueChange = { vlessSecurityInput = it.trim().lowercase() },
+                                        label = { Text("الأمان (tls/reality)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = vlessSniInput,
+                                        onValueChange = { vlessSniInput = it.trim() },
+                                        label = { Text("SNI", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = vlessWsHostInput,
+                                        onValueChange = { vlessWsHostInput = it.trim() },
+                                        label = { Text("Host Header", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = vlessWsPathInput,
+                                        onValueChange = { vlessWsPathInput = it.trim() },
+                                        label = { Text("Path (/...)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1.8f)
+                                    )
+                                    OutlinedTextField(
+                                        value = vlessEncryptionInput,
+                                        onValueChange = { vlessEncryptionInput = it.trim() },
+                                        label = { Text("Encryption", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                        "vps" -> {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                OutlinedTextField(
+                                    value = vpsUrlInput,
+                                    onValueChange = { vpsUrlInput = it },
+                                    label = { Text("رابط خادم VPS (https://proxy.example.com)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                        else -> {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    OutlinedTextField(
+                                        value = hostInput,
+                                        onValueChange = { hostInput = it },
+                                        label = { Text("الخادم (Server / IP)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(2.2f)
+                                    )
+                                    OutlinedTextField(
+                                        value = portInput,
+                                        onValueChange = { txt -> if (txt.all { it.isDigit() } && txt.length <= 5) portInput = txt },
+                                        label = { Text("المنفذ (Port)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    OutlinedTextField(
+                                        value = usernameInput,
+                                        onValueChange = { usernameInput = it },
+                                        label = { Text("اسم المستخدم (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedTextField(
+                                        value = passwordInput,
+                                        onValueChange = { passwordInput = it },
+                                        label = { Text("كلمة المرور (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                        trailingIcon = {
+                                            IconButton(onClick = { showPassword = !showPassword }) {
+                                                Icon(
+                                                    imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
                         }
                     }
@@ -3463,7 +3839,7 @@ private fun AdminProxyManagerTab(
                     OutlinedTextField(
                         value = labelInput,
                         onValueChange = { labelInput = it },
-                        label = { Text("اسم البروكسي التعريفي (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
+                        label = { Text(if (selectedType == "vless") "اسم العقدة (مثال: ahmed1986y)" else "اسم البروكسي التعريفي (اختياري)", fontFamily = TajawalFontFamily, fontSize = 11.sp) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -3471,11 +3847,19 @@ private fun AdminProxyManagerTab(
                     Button(
                         onClick = {
                             val parsedPort = portInput.trim().toIntOrNull() ?: 0
-                            if (selectedType == "vps" && vpsUrlInput.isBlank()) {
+                            if (selectedType == "vless") {
+                                if (!AdminVlessHelper.isValidUuid(vlessUuidInput)) {
+                                    Toast.makeText(context, "تأكد من إدخال UUID صحيح", Toast.LENGTH_SHORT).show()
+                                    return@Button
+                                }
+                                if (hostInput.isBlank() || parsedPort !in 1..65535) {
+                                    Toast.makeText(context, "تأكد من إدخال الخادم ورقم المنفذ الصحيح (1-65535)", Toast.LENGTH_SHORT).show()
+                                    return@Button
+                                }
+                            } else if (selectedType == "vps" && vpsUrlInput.isBlank()) {
                                 Toast.makeText(context, "أدخل رابط خادم VPS", Toast.LENGTH_SHORT).show()
                                 return@Button
-                            }
-                            if (selectedType != "vps" && (hostInput.isBlank() || parsedPort !in 1..65535)) {
+                            } else if (selectedType != "vps" && (hostInput.isBlank() || parsedPort !in 1..65535)) {
                                 Toast.makeText(context, "تأكد من إدخال الخادم ورقم المنفذ الصحيح (1-65535)", Toast.LENGTH_SHORT).show()
                                 return@Button
                             }
@@ -3490,25 +3874,45 @@ private fun AdminProxyManagerTab(
                                 password = passwordInput,
                                 vpsUrl = vpsUrlInput.trim(),
                                 label = labelInput.trim(),
-                                activate = true
+                                activate = true,
+                                uuid = vlessUuidInput.trim(),
+                                network = vlessNetworkInput.trim().ifBlank { "ws" },
+                                security = vlessSecurityInput.trim().ifBlank { "tls" },
+                                sni = vlessSniInput.trim(),
+                                wsHost = vlessWsHostInput.trim().ifBlank { vlessSniInput.trim() },
+                                wsPath = vlessWsPathInput.trim().ifBlank { "/" },
+                                encryption = vlessEncryptionInput.trim().ifBlank { "none" },
+                                flow = vlessFlowInput.trim(),
+                                fingerprint = vlessFingerprintInput.trim(),
+                                publicKey = vlessPublicKeyInput.trim(),
+                                shortId = vlessShortIdInput.trim(),
+                                alpn = vlessAlpnInput.trim(),
+                                isEnabled = true
                             ) { ok, list, err ->
                                 isBusy = false
                                 if (ok) {
                                     onProxiesChanged(list)
                                     resetForm()
-                                    Toast.makeText(context, "تم حفظ البروكسي وتفعيله ✅", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, if (selectedType == "vless") "تم حفظ عقدة توراي وتفعيلها" else "تم حفظ البروكسي وتفعيله", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    Toast.makeText(context, err ?: "فشل حفظ البروكسي", Toast.LENGTH_LONG).show()
+                                    Toast.makeText(context, err ?: "فشل الحفظ", Toast.LENGTH_LONG).show()
                                 }
                             }
                         },
                         enabled = !isBusy,
-                        colors = ButtonDefaults.buttonColors(containerColor = primaryAccent, contentColor = Color.Black),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selectedType == "vless") vlessAccent else primaryAccent,
+                            contentColor = Color.Black
+                        ),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().height(46.dp)
                     ) {
                         Text(
-                            text = if (editingId != null) "حفظ التعديلات وتفعيل" else "حفظ وتفعيل البروكسي",
+                            text = when {
+                                editingId != null -> "حفظ التعديلات وتفعيل"
+                                selectedType == "vless" -> "حفظ وتفعيل عقدة توراي"
+                                else -> "حفظ وتفعيل البروكسي"
+                            },
                             fontFamily = TajawalFontFamily,
                             fontWeight = FontWeight.ExtraBold
                         )
@@ -3517,19 +3921,59 @@ private fun AdminProxyManagerTab(
             }
         }
 
-        // Saved Proxies List
+        // Saved Nodes / Proxies List Header
         item {
-            Text(
-                text = "قائمة البروكسيات المحفوظة (${proxies.size})",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = TajawalFontFamily,
-                color = textPrimary,
-                modifier = Modifier.padding(top = 4.dp)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = when (activeFilter) {
+                        "vless" -> "عقد توراي المحفوظة (${filteredProxies.size})"
+                        "classic" -> "البروكسيات التقليدية (${filteredProxies.size})"
+                        else -> "قائمة البروكسيات وعقد توراي (${filteredProxies.size})"
+                    },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = textPrimary
+                )
+                if (activeFilter != "classic" && proxies.none { it.type == "vless" && it.uuid.equals("0ecb6cfa-6f4a-44c1-8da5-5d81bfdffb49", ignoreCase = true) }) {
+                    TextButton(
+                        onClick = {
+                            isBusy = true
+                            AdminApiClient.saveBrowserProxy(
+                                context = context,
+                                type = "vless",
+                                host = "",
+                                port = 0,
+                                username = "",
+                                password = "",
+                                vpsUrl = "",
+                                label = "ahmed1986y",
+                                proxyLink = AdminVlessHelper.PRESET_VLESS_URI,
+                                activate = true,
+                                isEnabled = true
+                            ) { ok, list, err ->
+                                isBusy = false
+                                if (ok) {
+                                    onProxiesChanged(list)
+                                    Toast.makeText(context, "تمت استعادة عقدة ahmed1986y", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, err ?: "فشل الاستيراد", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
+                        enabled = !isBusy
+                    ) {
+                        Text("إضافة ahmed1986y", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = vlessAccent, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
-        if (proxies.isEmpty()) {
+        if (filteredProxies.isEmpty()) {
             item {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -3542,24 +3986,52 @@ private fun AdminProxyManagerTab(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Default.Public, contentDescription = null, tint = textMuted, modifier = Modifier.size(30.dp))
-                        Text("لا توجد بروكسيات مضافة بعد", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = textPrimary)
-                        Text("أضف بروكسي SOCKS5 أو HTTP أو VPS بالأعلى ليعمل فوراً عند الضغط على الدرع في متصفح M3U", fontSize = 11.sp, fontFamily = TajawalFontFamily, color = textMuted)
+                        Icon(
+                            if (activeFilter == "vless") Icons.Default.Bolt else Icons.Default.Public,
+                            contentDescription = null,
+                            tint = textMuted,
+                            modifier = Modifier.size(30.dp)
+                        )
+                        Text(
+                            if (activeFilter == "vless") "لا توجد عقد توراي مضافة بعد" else "لا توجد بروكسيات مضافة بعد",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = TajawalFontFamily,
+                            color = textPrimary
+                        )
+                        Text(
+                            "الصق رابط vless:// أو SOCKS5 أو HTTP بالأعلى ليعمل فوراً في متصفح غرفة M3U",
+                            fontSize = 11.sp,
+                            fontFamily = TajawalFontFamily,
+                            color = textMuted
+                        )
                     }
                 }
             }
         } else {
-            items(proxies, key = { it.id }) { px ->
+            items(filteredProxies, key = { it.id }) { px ->
+                val isVless = px.type == "vless"
+                val cardAccent = if (isVless) vlessAccent else if (px.type == "vps") CommandCyan else primaryAccent
                 val localCheck = localTestStatusMap[px.id]
                 val isTestingThis = testingProxyId == px.id
+                val isUuidShown = revealedUuidIds.contains(px.id)
+
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (px.isActive) primaryAccent.copy(alpha = 0.08f) else panel,
-                    border = BorderStroke(1.dp, if (px.isActive) primaryAccent else border),
+                    color = when {
+                        px.isActive -> cardAccent.copy(alpha = 0.10f)
+                        !px.isEnabled -> panel.copy(alpha = 0.65f)
+                        else -> panel
+                    },
+                    border = BorderStroke(1.dp, if (px.isActive) cardAccent else if (!px.isEnabled) border.copy(alpha = 0.5f) else border),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
                             if (isBusy) return@clickable
+                            if (!px.isEnabled) {
+                                Toast.makeText(context, "فعّل مفتاح التشغيل للعقدة أولاً", Toast.LENGTH_SHORT).show()
+                                return@clickable
+                            }
                             isBusy = true
                             AdminApiClient.activateBrowserProxy(context, px.id, !px.isActive) { ok, list, err ->
                                 isBusy = false
@@ -3567,7 +4039,7 @@ private fun AdminProxyManagerTab(
                                     onProxiesChanged(list)
                                     Toast.makeText(
                                         context,
-                                        if (!px.isActive) "تم تفعيل: ${px.label}" else "تم إيقاف البروكسي",
+                                        if (!px.isActive) "تم تفعيل: ${px.label}" else "تم إيقاف النفق",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 } else if (!err.isNullOrBlank()) {
@@ -3588,22 +4060,24 @@ private fun AdminProxyManagerTab(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.CheckCircle,
+                                    imageVector = if (px.isActive) Icons.Default.CheckCircle else if (isVless) Icons.Default.Bolt else Icons.Default.Shield,
                                     contentDescription = null,
-                                    tint = if (px.isActive) primaryAccent else textMuted.copy(alpha = 0.35f),
+                                    tint = if (px.isActive) cardAccent else if (px.isEnabled) textMuted else textMuted.copy(alpha = 0.35f),
                                     modifier = Modifier.size(22.dp)
                                 )
-                                Column(modifier = Modifier.weight(1f)) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Surface(
                                             shape = RoundedCornerShape(4.dp),
-                                            color = (if (px.type == "vps") CommandCyan else primaryAccent).copy(alpha = 0.16f)
+                                            color = cardAccent.copy(alpha = 0.18f)
                                         ) {
                                             Text(
-                                                text = px.type.uppercase(),
+                                                text = if (isVless) {
+                                                    "VLESS • ${(px.network.ifBlank { "ws" }).uppercase()} • ${(px.security.ifBlank { "tls" }).uppercase()}"
+                                                } else px.type.uppercase(),
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.ExtraBold,
-                                                color = if (px.type == "vps") CommandCyan else primaryAccent,
+                                                color = cardAccent,
                                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                             )
                                         }
@@ -3612,34 +4086,84 @@ private fun AdminProxyManagerTab(
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = TajawalFontFamily,
-                                            color = textPrimary,
+                                            color = if (px.isEnabled) textPrimary else textMuted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     Text(
-                                        text = if (px.type == "vps") px.vpsUrl else "${px.host}:${px.port}" + if (px.username.isNotBlank()) " • ${px.username}" else "",
+                                        text = when {
+                                            px.type == "vps" -> px.vpsUrl
+                                            isVless -> "${px.host}:${px.port}" + (if (px.sni.isNotBlank()) " • SNI: ${px.sni}" else "")
+                                            else -> "${px.host}:${px.port}" + if (px.username.isNotBlank()) " • ${px.username}" else ""
+                                        },
                                         fontSize = 11.sp,
                                         color = textMuted,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (isVless) {
+                                        if (px.wsHost.isNotBlank() || px.wsPath.isNotBlank()) {
+                                            Text(
+                                                text = "Host: ${px.wsHost.ifBlank { "-" }} • Path: ${px.wsPath.ifBlank { "/" }}",
+                                                fontSize = 10.sp,
+                                                color = textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                text = "UUID: ${if (isUuidShown) px.uuid else AdminVlessHelper.maskUuid(px.uuid)}",
+                                                fontSize = 10.sp,
+                                                color = textMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            Icon(
+                                                imageVector = if (isUuidShown) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = "إظهار/إخفاء UUID",
+                                                tint = textMuted,
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clickable {
+                                                        revealedUuidIds = if (isUuidShown) revealedUuidIds - px.id else revealedUuidIds + px.id
+                                                    }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            if (px.isActive) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = primaryAccent.copy(alpha = 0.18f)
-                                ) {
-                                    Text(
-                                        text = "متصل",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = TajawalFontFamily,
-                                        color = primaryAccent,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
+                            // Per-node independent ON/OFF switch
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Switch(
+                                    checked = px.isEnabled,
+                                    enabled = !isBusy,
+                                    onCheckedChange = { nextEnabled ->
+                                        isBusy = true
+                                        AdminApiClient.toggleBrowserProxyEnabled(context, px.id, nextEnabled) { ok, list, err ->
+                                            isBusy = false
+                                            if (ok) {
+                                                onProxiesChanged(list)
+                                                Toast.makeText(
+                                                    context,
+                                                    if (nextEnabled) "تم تشغيل العقدة" else "تم إطفاء العقدة",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else if (!err.isNullOrBlank()) {
+                                                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    }
+                                )
+                                Text(
+                                    text = if (px.isActive) "نشط" else if (px.isEnabled) "جاهز" else "متوقف",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = TajawalFontFamily,
+                                    color = if (px.isActive) cardAccent else if (px.isEnabled) primaryAccent else CommandRose
+                                )
                             }
                         }
 
@@ -3648,7 +4172,7 @@ private fun AdminProxyManagerTab(
                             localCheck != null -> localCheck.second
                             px.lastCheckOk == true -> "متاح (${px.lastLatencyMs} ms)"
                             px.lastCheckOk == false -> "غير مستجيب"
-                            else -> "اضغط فحص لاختبار الاتصال"
+                            else -> "اضغط فحص لاختبار الاتصال الحقيقي"
                         }
                         val statusColor = when {
                             isTestingThis -> CommandCyan
@@ -3665,12 +4189,14 @@ private fun AdminProxyManagerTab(
                         ) {
                             Text(
                                 text = statusLabel,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
                                 fontFamily = TajawalFontFamily,
                                 color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                                 TextButton(
                                     onClick = {
                                         testingProxyId = px.id
@@ -3685,13 +4211,17 @@ private fun AdminProxyManagerTab(
                                                 }
                                                 return@launch
                                             }
-                                            val tunnelRes = probeAdminProxyEndToEnd(
-                                                type = px.type,
-                                                proxyHost = px.host,
-                                                proxyPort = px.port,
-                                                username = px.username,
-                                                password = px.password
-                                            )
+                                            val tunnelRes = if (isVless) {
+                                                AdminVlessHelper.probeVlessNodeEndToEnd(px)
+                                            } else {
+                                                probeAdminProxyEndToEnd(
+                                                    type = px.type,
+                                                    proxyHost = px.host,
+                                                    proxyPort = px.port,
+                                                    username = px.username,
+                                                    password = px.password
+                                                )
+                                            }
                                             withContext(Dispatchers.Main) {
                                                 testingProxyId = null
                                                 localTestStatusMap = localTestStatusMap + (px.id to tunnelRes)
@@ -3699,11 +4229,29 @@ private fun AdminProxyManagerTab(
                                         }
                                     },
                                     enabled = !isTestingThis,
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
                                     Icon(Icons.Default.Speed, contentDescription = null, modifier = Modifier.size(14.dp), tint = CommandCyan)
-                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Spacer(modifier = Modifier.width(2.dp))
                                     Text("فحص", fontFamily = TajawalFontFamily, fontSize = 11.sp, color = CommandCyan)
+                                }
+
+                                if (isVless) {
+                                    IconButton(
+                                        onClick = {
+                                            val link = AdminVlessHelper.buildVlessUri(px)
+                                            AdminVlessHelper.copyText(context, "VLESS URI", link, "تم نسخ رابط توراي")
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = "نسخ رابط توراي", tint = textMuted, modifier = Modifier.size(15.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { AdminVlessHelper.openInExternalV2RayApp(context, px) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Default.OpenInNew, contentDescription = "فتح في تطبيق توراي", tint = vlessAccent, modifier = Modifier.size(15.dp))
+                                    }
                                 }
 
                                 IconButton(
@@ -3716,10 +4264,22 @@ private fun AdminProxyManagerTab(
                                         passwordInput = px.password
                                         vpsUrlInput = px.vpsUrl
                                         labelInput = px.label
+                                        vlessUuidInput = px.uuid
+                                        vlessNetworkInput = px.network.ifBlank { "ws" }
+                                        vlessSecurityInput = px.security.ifBlank { "tls" }
+                                        vlessSniInput = px.sni
+                                        vlessWsHostInput = px.wsHost
+                                        vlessWsPathInput = px.wsPath.ifBlank { "/" }
+                                        vlessEncryptionInput = px.encryption.ifBlank { "none" }
+                                        vlessFlowInput = px.flow
+                                        vlessFingerprintInput = px.fingerprint
+                                        vlessPublicKeyInput = px.publicKey
+                                        vlessShortIdInput = px.shortId
+                                        vlessAlpnInput = px.alpn
                                     },
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = textMuted, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.Edit, contentDescription = "تعديل", tint = textMuted, modifier = Modifier.size(15.dp))
                                 }
 
                                 IconButton(
@@ -3730,16 +4290,16 @@ private fun AdminProxyManagerTab(
                                             if (ok) {
                                                 onProxiesChanged(list)
                                                 if (editingId == px.id) resetForm()
-                                                Toast.makeText(context, "تم حذف البروكسي", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(context, "تم حذف العقدة", Toast.LENGTH_SHORT).show()
                                             } else if (!err.isNullOrBlank()) {
                                                 Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     },
                                     enabled = !isBusy,
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.Delete, contentDescription = "حذف", tint = CommandRose, modifier = Modifier.size(15.dp))
                                 }
                             }
                         }

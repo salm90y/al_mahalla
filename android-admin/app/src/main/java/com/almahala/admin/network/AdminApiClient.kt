@@ -2198,6 +2198,19 @@ object AdminApiClient {
         label: String,
         proxyLink: String = "",
         activate: Boolean = true,
+        uuid: String = "",
+        network: String = "",
+        security: String = "",
+        sni: String = "",
+        wsHost: String = "",
+        wsPath: String = "",
+        encryption: String = "none",
+        flow: String = "",
+        fingerprint: String = "",
+        publicKey: String = "",
+        shortId: String = "",
+        alpn: String = "",
+        isEnabled: Boolean = true,
         callback: (Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
     ) {
         val body = JSONObject().apply {
@@ -2210,6 +2223,21 @@ object AdminApiClient {
             put("vpsUrl", vpsUrl.trim())
             put("label", label.trim())
             if (proxyLink.isNotBlank()) put("proxyLink", proxyLink.trim())
+            if (type.equals("vless", ignoreCase = true) || uuid.isNotBlank()) {
+                put("uuid", uuid.trim())
+                if (network.isNotBlank()) put("network", network.trim())
+                if (security.isNotBlank()) put("security", security.trim())
+                put("sni", sni.trim())
+                put("wsHost", wsHost.trim())
+                put("wsPath", wsPath.trim())
+                put("encryption", encryption.trim().ifBlank { "none" })
+                if (flow.isNotBlank()) put("flow", flow.trim())
+                if (fingerprint.isNotBlank()) put("fingerprint", fingerprint.trim())
+                if (publicKey.isNotBlank()) put("publicKey", publicKey.trim())
+                if (shortId.isNotBlank()) put("shortId", shortId.trim())
+                if (alpn.isNotBlank()) put("alpn", alpn.trim())
+            }
+            put("isEnabled", isEnabled)
             put("activate", activate)
         }
         executeWithFallback(context, "/api/admin/proxies", "POST", body.toString()) { ok, raw, err ->
@@ -2311,6 +2339,34 @@ object AdminApiClient {
         }
     }
 
+    fun toggleBrowserProxyEnabled(
+        context: Context,
+        id: String,
+        isEnabled: Boolean,
+        callback: (Boolean, List<AdminBrowserProxyItem>, String?) -> Unit
+    ) {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("isEnabled", isEnabled)
+        }
+        executeWithFallback(context, "/api/admin/proxies/toggle", "POST", body.toString()) { ok, raw, err ->
+            if (!ok) {
+                callback(false, emptyList(), err)
+                return@executeWithFallback
+            }
+            try {
+                val arr = JSONObject(raw).optJSONArray("proxies") ?: JSONArray()
+                val list = mutableListOf<AdminBrowserProxyItem>()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { list.add(parseBrowserProxyItem(it)) }
+                }
+                callback(true, list, null)
+            } catch (e: Exception) {
+                callback(false, emptyList(), e.message)
+            }
+        }
+    }
+
     private fun parseBrowserProxyItem(o: JSONObject): AdminBrowserProxyItem {
         val checkOk = if (o.isNull("lastCheckOk")) null else o.optBoolean("lastCheckOk", false)
         return AdminBrowserProxyItem(
@@ -2322,6 +2378,20 @@ object AdminApiClient {
             username = o.optString("username", ""),
             password = o.optString("password", ""),
             vpsUrl = o.optString("vpsUrl", ""),
+            uuid = o.optString("uuid", ""),
+            network = o.optString("network", ""),
+            security = o.optString("security", ""),
+            sni = o.optString("sni", ""),
+            wsHost = o.optString("wsHost", ""),
+            wsPath = o.optString("wsPath", ""),
+            encryption = o.optString("encryption", "none").ifBlank { "none" },
+            flow = o.optString("flow", ""),
+            fingerprint = o.optString("fingerprint", ""),
+            publicKey = o.optString("publicKey", ""),
+            shortId = o.optString("shortId", ""),
+            alpn = o.optString("alpn", ""),
+            rawUri = o.optString("rawUri", ""),
+            isEnabled = if (o.has("isEnabled")) o.optBoolean("isEnabled", true) else true,
             isActive = o.optBoolean("isActive", false),
             lastLatencyMs = o.optInt("lastLatencyMs", 0),
             lastCheckOk = checkOk,

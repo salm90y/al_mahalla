@@ -315,6 +315,15 @@ fun Ps1GamesRoomScreen(
     var pspTexScale by remember { mutableIntStateOf(GameControlPrefs.getPspTexScale(context)) }
     var gameSpeedPercent by remember { mutableIntStateOf(GameControlPrefs.getGameSpeedPercent(context)) }
     val gameSpeedPercentRef = remember { AtomicInteger(gameSpeedPercent) }
+    var ndsLayoutMode by remember { mutableIntStateOf(GameControlPrefs.getNdsLayoutMode(context)) }
+    var ndsScreenGap by remember { mutableIntStateOf(GameControlPrefs.getNdsScreenGap(context)) }
+    var ndsConsoleMode by remember { mutableIntStateOf(GameControlPrefs.getNdsConsoleMode(context)) }
+    var ndsMicBlowing by remember { mutableStateOf(false) }
+    var ndsLidClosed by remember { mutableStateOf(false) }
+    val isNdsGameActive = remember(selectedGame?.platform, isGameRunning) {
+        val p = selectedGame?.platform?.trim()?.lowercase().orEmpty()
+        p == "nds" || p == "ds" || p == "nds_desmume" || (isGameRunning && NativeCoreBridge.safeIsNdsCore())
+    }
     var panelTouchMask by remember { mutableIntStateOf(0) }
     val fullscreenTouchButtons = remember { mutableStateMapOf<Int, Boolean>() }
     var fullscreenDirectionMask by remember { mutableIntStateOf(0) }
@@ -344,6 +353,19 @@ fun Ps1GamesRoomScreen(
                 speedPercentOverride = gameSpeedPercent
             )
         }
+    }
+
+    LaunchedEffect(ndsLayoutMode, ndsScreenGap, ndsConsoleMode, ndsMicBlowing, ndsLidClosed, isGameRunning) {
+        GameControlPrefs.setNdsLayoutMode(context, ndsLayoutMode)
+        GameControlPrefs.setNdsScreenGap(context, ndsScreenGap)
+        GameControlPrefs.setNdsConsoleMode(context, ndsConsoleMode)
+        NativeCoreBridge.safeSetNdsOptions(
+            layoutMode = ndsLayoutMode,
+            screenGap = ndsScreenGap,
+            consoleMode = ndsConsoleMode,
+            micBlow = ndsMicBlowing,
+            lidClosed = ndsLidClosed
+        )
     }
 
     LaunchedEffect(selectedGame?.platform) {
@@ -2326,6 +2348,24 @@ fun Ps1GamesRoomScreen(
                             }
                         }
                     }
+                    if (isNdsGameActive) {
+                        Spacer(modifier = Modifier.height(5.dp))
+                        NdsQuickToolsBar(
+                            layoutMode = ndsLayoutMode,
+                            micBlowing = ndsMicBlowing,
+                            lidClosed = ndsLidClosed,
+                            isDark = isDark,
+                            compact = false,
+                            onCycleLayout = {
+                                ndsLayoutMode = NdsScreenLayout.fromCode(ndsLayoutMode).next().code
+                            },
+                            onSwapScreens = {
+                                ndsLayoutMode = NdsScreenLayout.fromCode(ndsLayoutMode).swap().code
+                            },
+                            onMicBlowChange = { ndsMicBlowing = it },
+                            onToggleLid = { ndsLidClosed = !ndsLidClosed }
+                        )
+                    }
                 }
 
                 val anySpeaking = roomUsers.any { it.isSpeaking } || isIntercomTalking
@@ -2943,6 +2983,28 @@ fun Ps1GamesRoomScreen(
                                             }
                                         )
 
+                                        HorizontalDivider(color = if (isDark) DarkBorder else Color(0xFFE2EAFD))
+
+                                        NdsAdvancedSettingsSection(
+                                            ndsLayoutMode = ndsLayoutMode,
+                                            ndsScreenGap = ndsScreenGap,
+                                            ndsConsoleMode = ndsConsoleMode,
+                                            hasExternalBios = remember(isGameRunning, selectedGame?.id) { coreManager.hasNdsBios(context) },
+                                            hasDsiBios = remember(isGameRunning, selectedGame?.id) { coreManager.hasDsiBios(context) },
+                                            isDark = isDark,
+                                            onLayoutModeChange = { ndsLayoutMode = it },
+                                            onScreenGapChange = { ndsScreenGap = it },
+                                            onConsoleModeChange = { ndsConsoleMode = it },
+                                            onResetDefaults = {
+                                                ndsLayoutMode = 0
+                                                ndsScreenGap = 0
+                                                ndsConsoleMode = 0
+                                                ndsMicBlowing = false
+                                                ndsLidClosed = false
+                                                Toast.makeText(context, "تمت استعادة إعدادات Nintendo DS الافتراضية ✅", Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+
                                         Surface(
                                             shape = RoundedCornerShape(10.dp),
                                             color = if (isDark) Color(0xFF052E16) else Color(0xFFF0FDF4),
@@ -3033,9 +3095,11 @@ fun Ps1GamesRoomScreen(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
+                                isTouchPointerEnabled = isNdsGameActive
                             }
                         },
                         update = { sv ->
+                            sv.isTouchPointerEnabled = isNdsGameActive
                             if (runCatching { sv.holder?.surface?.isValid == true }.getOrDefault(false)) {
                                 NativeCoreBridge.safeSetSurface(sv.holder.surface)
                             }
@@ -3065,6 +3129,32 @@ fun Ps1GamesRoomScreen(
                     )
                 } else {
                     Spacer(modifier = Modifier.weight(1f))
+                }
+                if (isNdsGameActive) {
+                    NdsQuickToolsBar(
+                        layoutMode = ndsLayoutMode,
+                        micBlowing = ndsMicBlowing,
+                        lidClosed = ndsLidClosed,
+                        isDark = true,
+                        compact = true,
+                        onCycleLayout = {
+                            onInteract()
+                            ndsLayoutMode = NdsScreenLayout.fromCode(ndsLayoutMode).next().code
+                        },
+                        onSwapScreens = {
+                            onInteract()
+                            ndsLayoutMode = NdsScreenLayout.fromCode(ndsLayoutMode).swap().code
+                        },
+                        onMicBlowChange = {
+                            onInteract()
+                            ndsMicBlowing = it
+                        },
+                        onToggleLid = {
+                            onInteract()
+                            ndsLidClosed = !ndsLidClosed
+                        },
+                        modifier = Modifier.weight(1f, fill = false).widthIn(max = 260.dp)
+                    )
                 }
                 if (showTouchControls) {
                     FullscreenIconChip(
@@ -3731,10 +3821,12 @@ private fun Ps1EmbeddedStageBox(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
+                            isTouchPointerEnabled = isNdsGameActive
                             onHostSurfaceReady(this)
                         }
                     },
                     update = { sv ->
+                        sv.isTouchPointerEnabled = isNdsGameActive
                         onHostSurfaceReady(sv)
                         if (runCatching { sv.holder?.surface?.isValid == true }.getOrDefault(false)) {
                             NativeCoreBridge.safeSetSurface(sv.holder.surface)

@@ -147,6 +147,41 @@ enum class VideoQualityMode(
     }
 }
 
+enum class NdsScreenLayout(
+    val code: Int,
+    val shortAr: String,
+    val titleAr: String
+) {
+    TOP_BOTTOM(0, "عمودي", "فوق / تحت (أصلي)"),
+    LEFT_RIGHT(1, "أفقي", "جنباً إلى جنب"),
+    HYBRID_TOP(2, "علوية كبيرة", "هجين (العلوية كبيرة)"),
+    HYBRID_BOTTOM(3, "سفلية كبيرة", "هجين (اللمس كبيرة)"),
+    TOP_ONLY(4, "علوية فقط", "الشاشة العلوية فقط"),
+    BOTTOM_ONLY(5, "لمس فقط", "شاشة اللمس فقط"),
+    BOTTOM_TOP(6, "معكوس عمودي", "تحت / فوق (معكوس)"),
+    RIGHT_LEFT(7, "معكوس أفقي", "يمين / يسار (معكوس)");
+
+    fun next(): NdsScreenLayout {
+        val list = entries
+        return list[(ordinal + 1) % list.size]
+    }
+
+    fun swap(): NdsScreenLayout = when (this) {
+        TOP_BOTTOM -> BOTTOM_TOP
+        BOTTOM_TOP -> TOP_BOTTOM
+        LEFT_RIGHT -> RIGHT_LEFT
+        RIGHT_LEFT -> LEFT_RIGHT
+        HYBRID_TOP -> HYBRID_BOTTOM
+        HYBRID_BOTTOM -> HYBRID_TOP
+        TOP_ONLY -> BOTTOM_ONLY
+        BOTTOM_ONLY -> TOP_ONLY
+    }
+
+    companion object {
+        fun fromCode(code: Int): NdsScreenLayout = entries.firstOrNull { it.code == code } ?: TOP_BOTTOM
+    }
+}
+
 object GameControlPrefs {
     private const val PREFS_NAME = "almahala_game_controls_v1"
     private const val KEY_CONTROLLER_STYLE = "controller_style"
@@ -244,6 +279,26 @@ object GameControlPrefs {
     fun getGameSpeedPercent(context: Context): Int = prefs(context).getInt(KEY_GAME_SPEED_PCT, 100).coerceIn(60, 100)
     fun setGameSpeedPercent(context: Context, pct: Int) {
         prefs(context).edit().putInt(KEY_GAME_SPEED_PCT, pct.coerceIn(60, 100)).apply()
+    }
+
+    // Nintendo DS / DSi (melonDS + DeSmuME) Preferences
+    private const val KEY_NDS_LAYOUT = "nds_layout_mode"
+    private const val KEY_NDS_GAP = "nds_screen_gap"
+    private const val KEY_NDS_CONSOLE_MODE = "nds_console_mode"
+
+    fun getNdsLayoutMode(context: Context): Int = prefs(context).getInt(KEY_NDS_LAYOUT, 0).coerceIn(0, 7)
+    fun setNdsLayoutMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_NDS_LAYOUT, mode.coerceIn(0, 7)).apply()
+    }
+
+    fun getNdsScreenGap(context: Context): Int = prefs(context).getInt(KEY_NDS_GAP, 0).coerceIn(0, 90)
+    fun setNdsScreenGap(context: Context, gap: Int) {
+        prefs(context).edit().putInt(KEY_NDS_GAP, gap.coerceIn(0, 90)).apply()
+    }
+
+    fun getNdsConsoleMode(context: Context): Int = prefs(context).getInt(KEY_NDS_CONSOLE_MODE, 0).let { if (it == 1) 1 else 0 }
+    fun setNdsConsoleMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_NDS_CONSOLE_MODE, if (mode == 1) 1 else 0).apply()
     }
 
     // Per-group freely draggable gamepad layout offsets (separate saved layouts for Portrait & Landscape!)
@@ -1750,4 +1805,297 @@ fun mergePadMask(buttonsMap: Map<Int, Boolean>, directionMask: Int): Int {
         }
     }
     return mask
+}
+
+@Composable
+fun NdsQuickToolsBar(
+    layoutMode: Int,
+    micBlowing: Boolean,
+    lidClosed: Boolean,
+    isDark: Boolean,
+    compact: Boolean = false,
+    onCycleLayout: () -> Unit,
+    onSwapScreens: () -> Unit,
+    onMicBlowChange: (Boolean) -> Unit,
+    onToggleLid: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val curLayout = NdsScreenLayout.fromCode(layoutMode)
+    val accent = Color(0xFF0284C7)
+    val bgIdle = if (compact) Color(0xFF0F172A).copy(alpha = 0.78f) else (if (isDark) DarkSurface else Color.White)
+    val borderIdle = if (compact) Color.White.copy(alpha = 0.22f) else (if (isDark) DarkBorder else Color(0xFFBAE6FD))
+    val textIdle = if (compact) Color.White else (if (isDark) DarkTextPrimary else Color(0xFF0F172A))
+    val barHeight = if (compact) 28.dp else 30.dp
+    val fontSize = if (compact) 9.sp else 9.5.sp
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            onClick = onCycleLayout,
+            shape = RoundedCornerShape(10.dp),
+            color = bgIdle,
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.55f)),
+            modifier = Modifier.height(barHeight)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(Icons.Default.Tune, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+                Text(
+                    text = curLayout.shortAr,
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = textIdle,
+                    maxLines = 1
+                )
+            }
+        }
+        Surface(
+            onClick = onSwapScreens,
+            shape = RoundedCornerShape(10.dp),
+            color = bgIdle,
+            border = BorderStroke(1.dp, borderIdle),
+            modifier = Modifier.height(barHeight)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(Icons.Default.Sync, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+                Text(
+                    text = "تبديل",
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = textIdle,
+                    maxLines = 1
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .height(barHeight)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (micBlowing) Color(0xFF0EA5E9) else bgIdle)
+                .border(1.dp, if (micBlowing) Color.White else borderIdle, RoundedCornerShape(10.dp))
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onMicBlowChange(true)
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                onMicBlowChange(false)
+                            }
+                        }
+                    }
+                }
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Mic,
+                    contentDescription = null,
+                    tint = if (micBlowing) Color.White else accent,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = if (micBlowing) "نفخ!" else "مايك",
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = if (micBlowing) Color.White else textIdle,
+                    maxLines = 1
+                )
+            }
+        }
+        Surface(
+            onClick = onToggleLid,
+            shape = RoundedCornerShape(10.dp),
+            color = if (lidClosed) Color(0xFFD97706).copy(alpha = 0.25f) else bgIdle,
+            border = BorderStroke(1.dp, if (lidClosed) Color(0xFFD97706) else borderIdle),
+            modifier = Modifier.height(barHeight)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = if (lidClosed) Icons.Default.Lock else Icons.Default.LockOpen,
+                    contentDescription = null,
+                    tint = if (lidClosed) Color(0xFFF59E0B) else accent,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = if (lidClosed) "الغطاء مغلق" else "الغطاء",
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = if (lidClosed) Color(0xFFF59E0B) else textIdle,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun NdsAdvancedSettingsSection(
+    ndsLayoutMode: Int,
+    ndsScreenGap: Int,
+    ndsConsoleMode: Int,
+    hasExternalBios: Boolean,
+    hasDsiBios: Boolean,
+    isDark: Boolean,
+    onLayoutModeChange: (Int) -> Unit,
+    onScreenGapChange: (Int) -> Unit,
+    onConsoleModeChange: (Int) -> Unit,
+    onResetDefaults: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = Color(0xFF0284C7)
+    val titleColor = if (isDark) DarkTextPrimary else Color(0xFF0F172A)
+    val subColor = if (isDark) DarkTextSecondary else Color(0xFF64748B)
+    val chipBgIdle = if (isDark) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+    val chipBorderIdle = if (isDark) DarkBorder else Color(0xFFCBD5E1)
+    val chipTextIdle = if (isDark) Color(0xFFCBD5E1) else Color(0xFF334155)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Default.SportsEsports, contentDescription = null, tint = accent, modifier = Modifier.size(17.dp))
+                Text(
+                    text = "إعدادات Nintendo DS / DSi (melonDS)",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = TajawalFontFamily,
+                    color = titleColor
+                )
+            }
+            Text(
+                text = "افتراضي",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = TajawalFontFamily,
+                color = accent,
+                modifier = Modifier.clickable { onResetDefaults() }.padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+
+        Text(
+            text = "وضع الجهاز (الافتراضي DS • يتطلب DSi ملفات bios/nand إضافية)",
+            fontSize = 9.5.sp,
+            fontFamily = TajawalFontFamily,
+            color = subColor
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(0 to "DS (مدمج جاهز)", 1 to (if (hasDsiBios) "DSi (جاهز)" else "DSi (BIOS اختياري)")).forEach { (code, label) ->
+                val active = ndsConsoleMode == code
+                Surface(
+                    onClick = { onConsoleModeChange(code) },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) accent else chipBgIdle,
+                    border = BorderStroke(1.dp, if (active) accent else chipBorderIdle),
+                    modifier = Modifier.weight(1f).height(30.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(label, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (active) Color.White else chipTextIdle, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = "تخطيط الشاشتين (اللمس يعمل مباشرة على الشاشة السفلية)",
+            fontSize = 9.5.sp,
+            fontFamily = TajawalFontFamily,
+            color = subColor
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            NdsScreenLayout.entries.forEach { layout ->
+                val active = ndsLayoutMode == layout.code
+                Surface(
+                    onClick = { onLayoutModeChange(layout.code) },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) accent else chipBgIdle,
+                    border = BorderStroke(1.dp, if (active) accent else chipBorderIdle),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 9.dp), contentAlignment = Alignment.Center) {
+                        Text(layout.shortAr, fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (active) Color.White else chipTextIdle, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = "الفجوة بين الشاشتين (Screen Gap)",
+            fontSize = 9.5.sp,
+            fontFamily = TajawalFontFamily,
+            color = subColor
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            listOf(0, 16, 32, 64, 90).forEach { gap ->
+                val active = ndsScreenGap == gap
+                Surface(
+                    onClick = { onScreenGapChange(gap) },
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (active) accent else chipBgIdle,
+                    border = BorderStroke(1.dp, if (active) accent else chipBorderIdle),
+                    modifier = Modifier.weight(1f).height(27.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("${gap}px", fontSize = 9.sp, fontWeight = FontWeight.Bold, fontFamily = TajawalFontFamily, color = if (active) Color.White else chipTextIdle, maxLines = 1)
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = if (isDark) Color(0xFF0C2D48) else Color(0xFFF0F9FF),
+            border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = if (hasExternalBios) {
+                    "حالة NDS BIOS: مفعّل BIOS خارجي (bios7/bios9/firmware) • المحرك الاحتياطي DeSmuME جاهز تلقائياً."
+                } else {
+                    "حالة NDS BIOS: يعمل بـ FreeBIOS/HLE المدمج فوراً بدون أي ملفات خارجية • يمكنك رفع nds_bios_pack.zip اختيارياً لأعلى توافق."
+                },
+                fontSize = 9.5.sp,
+                fontFamily = TajawalFontFamily,
+                color = if (isDark) Color(0xFFBAE6FD) else Color(0xFF0369A1),
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+            )
+        }
+    }
 }

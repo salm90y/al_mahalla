@@ -10103,7 +10103,7 @@ export default {
         },
         {
           id: "nds",
-          name: "نينتندو DS الحديث (ألعاب ≤ 512MB)",
+          name: "نينتندو DS / DSi (melonDS • ≤ 512MB)",
           short_name: "NDS",
           core_file_name: "melonds_libretro_android.so",
           core_key: "",
@@ -19952,12 +19952,27 @@ export default {
       type StoredBrowserProxy = {
         id: string;
         label: string;
-        type: "socks5" | "http" | "https" | "vps";
+        type: "socks5" | "http" | "https" | "vps" | "vless";
         host: string;
         port: number;
         username: string;
         password: string;
         vpsUrl: string;
+        // Optional V2Ray / VLESS fields
+        uuid?: string;
+        network?: string;
+        security?: string;
+        sni?: string;
+        wsHost?: string;
+        wsPath?: string;
+        encryption?: string;
+        flow?: string;
+        fingerprint?: string;
+        publicKey?: string;
+        shortId?: string;
+        alpn?: string;
+        rawUri?: string;
+        isEnabled?: boolean;
         isActive: boolean;
         lastLatencyMs: number;
         lastCheckOk: boolean | null;
@@ -20061,9 +20076,16 @@ export default {
           if (!raw) return { proxies: [], activeId: "" };
           const parsed: any = JSON.parse(raw);
           const list: StoredBrowserProxy[] = Array.isArray(parsed?.proxies) ? parsed.proxies : [];
-          const activeId = String(parsed?.activeId || list.find((p) => p.isActive)?.id || "");
+          const normalized = list.map((p) => ({
+            ...p,
+            isEnabled: p.isEnabled !== false
+          }));
+          let activeId = String(parsed?.activeId || normalized.find((p) => p.isActive)?.id || "");
+          if (activeId && !normalized.some((p) => p.id === activeId && p.isEnabled !== false)) {
+            activeId = normalized.find((p) => p.isEnabled !== false)?.id || "";
+          }
           return {
-            proxies: list.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId) })),
+            proxies: normalized.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId && p.isEnabled !== false) })),
             activeId
           };
         } catch {
@@ -20072,14 +20094,199 @@ export default {
       };
 
       const saveBrowserProxyStore = async (proxies: StoredBrowserProxy[], activeId: string) => {
-        const normalized = proxies.map((p) => ({ ...p, isActive: Boolean(activeId && p.id === activeId) }));
-        await writeAppConfigValue(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId }));
-        const activeProxy = normalized.find((p) => p.id === activeId && p.isActive);
+        const normalized = proxies.map((p) => {
+          const isEnabled = p.isEnabled !== false;
+          return {
+            ...p,
+            isEnabled,
+            isActive: Boolean(activeId && p.id === activeId && isEnabled)
+          };
+        });
+        const effectiveActiveId = normalized.some((p) => p.id === activeId && p.isEnabled) ? activeId : "";
+        await writeAppConfigValue(BROWSER_PROXIES_KV_KEY, JSON.stringify({ proxies: normalized, activeId: effectiveActiveId }));
+        const activeProxy = normalized.find((p) => p.id === effectiveActiveId && p.isActive);
         if (activeProxy && activeProxy.type === "vps" && activeProxy.vpsUrl) {
           await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, activeProxy.vpsUrl);
         } else {
           await writeAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY, "").catch(() => {});
         }
+      };
+
+      const sanitizeProxyToken = (val: string, maxLen = 256): string =>
+        String(val || "")
+          .replace(/[\r\n\t\x00-\x1f\x7f]/g, "")
+          .trim()
+          .slice(0, maxLen);
+
+      const isValidVlessUuid = (raw: string): boolean =>
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(raw || "").trim());
+
+      const buildCanonicalVlessUri = (p: {
+        uuid: string;
+        host: string;
+        port: number;
+        network?: string;
+        encryption?: string;
+        security?: string;
+        sni?: string;
+        wsHost?: string;
+        wsPath?: string;
+        flow?: string;
+        fingerprint?: string;
+        publicKey?: string;
+        shortId?: string;
+        alpn?: string;
+        label?: string;
+      }): string => {
+        const params = new URLSearchParams();
+        params.set("type", p.network || "ws");
+        params.set("encryption", p.encryption || "none");
+        params.set("security", p.security || "tls");
+        if (p.sni) params.set("sni", p.sni);
+        if (p.wsHost) params.set("host", p.wsHost);
+        if (p.wsPath) params.set("path", p.wsPath);
+        if (p.flow) params.set("flow", p.flow);
+        if (p.fingerprint) params.set("fp", p.fingerprint);
+        if (p.publicKey) params.set("pbk", p.publicKey);
+        if (p.shortId) params.set("sid", p.shortId);
+        if (p.alpn) params.set("alpn", p.alpn);
+        const hostPart = p.host.includes(":") && !p.host.startsWith("[") ? `[${p.host}]` : p.host;
+        const hashPart = p.label ? `#${encodeURIComponent(p.label)}` : "";
+        return `vless://${p.uuid}@${hostPart}:${p.port}?${params.toString()}${hashPart}`;
+      };
+
+      const parseVlessInput = (rawInput: string, overrideLabel = ""): { ok: true; item: Omit<StoredBrowserProxy, "id" | "isActive" | "lastLatencyMs" | "lastCheckOk" | "lastCheckedAt" | "createdAt" | "updatedAt"> } | { ok: false; error: string } => {
+        const trimmed = String(rawInput || "").trim();
+        if (!/^vless:\/\//i.test(trimmed)) {
+          return { ok: false, error: "يجب أن يبدأ رابط توراي بـ vless://" };
+        }
+        const withoutScheme = trimmed.slice("vless://".length);
+        const hashIdx = withoutScheme.indexOf("#");
+        const beforeHash = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
+        let tagRaw = hashIdx >= 0 ? withoutScheme.slice(hashIdx + 1) : "";
+        try {
+          tagRaw = decodeURIComponent(tagRaw);
+        } catch {
+          // keep raw tag if malformed percent encoding
+        }
+
+        const qIdx = beforeHash.indexOf("?");
+        const authority = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+        const queryStr = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : "";
+
+        const atIdx = authority.lastIndexOf("@");
+        if (atIdx <= 0) {
+          return { ok: false, error: "رابط VLESS يفتقد إلى معرف UUID أو عنوان الخادم" };
+        }
+        const uuid = sanitizeProxyToken(authority.slice(0, atIdx), 64).toLowerCase();
+        if (!isValidVlessUuid(uuid)) {
+          return { ok: false, error: "معرف UUID غير صالح (يجب أن يكون بصيغة RFC 4122 مثل xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)" };
+        }
+
+        let hostPort = authority.slice(atIdx + 1).trim();
+        // Strip accidental trailing slash
+        hostPort = hostPort.replace(/\/+$/, "");
+        let host = "";
+        let portStr = "";
+        if (hostPort.startsWith("[")) {
+          const closeIdx = hostPort.indexOf("]");
+          if (closeIdx < 0) return { ok: false, error: "عنوان IPv6 غير صالح في رابط VLESS" };
+          host = hostPort.slice(1, closeIdx);
+          portStr = hostPort.slice(closeIdx + 1).replace(/^:/, "");
+        } else {
+          const lastColon = hostPort.lastIndexOf(":");
+          if (lastColon <= 0) return { ok: false, error: "رابط VLESS يفتقد إلى رقم المنفذ (Port)" };
+          host = hostPort.slice(0, lastColon);
+          portStr = hostPort.slice(lastColon + 1);
+        }
+        host = sanitizeProxyToken(host, 253).replace(/^\[|\]$/g, "");
+        const port = Number(portStr);
+        if (!host || isPrivateOrDisallowedHost(host)) {
+          return { ok: false, error: "عنوان خادم VLESS غير صالح أو محظور" };
+        }
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          return { ok: false, error: "منفذ VLESS يجب أن يكون بين 1 و 65535" };
+        }
+
+        const qs = new URLSearchParams(queryStr);
+        const allowedNetworks = new Set(["ws", "tcp", "grpc", "httpupgrade", "xhttp", "h2"]);
+        const allowedSecurity = new Set(["tls", "reality", "none"]);
+
+        const networkRaw = sanitizeProxyToken(qs.get("type") || qs.get("net") || "ws", 24).toLowerCase();
+        const network = allowedNetworks.has(networkRaw) ? networkRaw : "";
+        if (!network) {
+          return { ok: false, error: `نوع النقل غير مدعوم: ${networkRaw}` };
+        }
+
+        const securityRaw = sanitizeProxyToken(qs.get("security") || "tls", 24).toLowerCase();
+        const security = allowedSecurity.has(securityRaw) ? securityRaw : "";
+        if (!security) {
+          return { ok: false, error: `نوع التشفير/الأمان غير مدعوم: ${securityRaw}` };
+        }
+
+        const encryption = sanitizeProxyToken(qs.get("encryption") || "none", 32).toLowerCase() || "none";
+        const sni = sanitizeProxyToken(qs.get("sni") || qs.get("peer") || "", 253);
+        const wsHost = sanitizeProxyToken(qs.get("host") || sni, 253);
+        let wsPath = qs.get("path") || "/";
+        try {
+          wsPath = decodeURIComponent(wsPath);
+        } catch {
+          // URLSearchParams already decoded once; keep value
+        }
+        wsPath = sanitizeProxyToken(wsPath, 512) || "/";
+        if (!wsPath.startsWith("/")) wsPath = "/" + wsPath;
+
+        const flow = sanitizeProxyToken(qs.get("flow") || "", 64);
+        const fingerprint = sanitizeProxyToken(qs.get("fp") || "", 32);
+        const publicKey = sanitizeProxyToken(qs.get("pbk") || "", 128);
+        const shortId = sanitizeProxyToken(qs.get("sid") || "", 64);
+        const alpn = sanitizeProxyToken(qs.get("alpn") || "", 128);
+        const label = sanitizeProxyToken(overrideLabel || tagRaw || `VLESS • ${sni || host}`, 80);
+
+        const rawUri = buildCanonicalVlessUri({
+          uuid,
+          host,
+          port,
+          network,
+          encryption,
+          security,
+          sni,
+          wsHost,
+          wsPath,
+          flow,
+          fingerprint,
+          publicKey,
+          shortId,
+          alpn,
+          label
+        });
+
+        return {
+          ok: true,
+          item: {
+            label,
+            type: "vless",
+            host,
+            port,
+            username: "",
+            password: "",
+            vpsUrl: "",
+            uuid,
+            network,
+            security,
+            sni,
+            wsHost,
+            wsPath,
+            encryption,
+            flow,
+            fingerprint,
+            publicKey,
+            shortId,
+            alpn,
+            rawUri,
+            isEnabled: true
+          }
+        };
       };
 
       const parseProxyPayload = (bodyData: any): { ok: true; item: Omit<StoredBrowserProxy, "id" | "isActive" | "lastLatencyMs" | "lastCheckOk" | "lastCheckedAt" | "createdAt" | "updatedAt"> } | { ok: false; error: string } => {
@@ -20090,7 +20297,89 @@ export default {
         let password = String(bodyData?.password || bodyData?.pass || "").trim();
         let vpsUrl = String(bodyData?.vpsUrl || "").trim().replace(/\/+$/, "");
         let label = String(bodyData?.label || bodyData?.name || "").trim();
-        const rawLink = String(bodyData?.proxyLink || bodyData?.link || bodyData?.url || "").trim();
+        const rawLink = String(bodyData?.proxyLink || bodyData?.link || bodyData?.url || bodyData?.rawUri || "").trim();
+        const isEnabled = bodyData?.isEnabled !== false;
+
+        // Direct VLESS URI paste (auto or explicit vless type)
+        if (rawLink && /^vless:\/\//i.test(rawLink)) {
+          const parsedVless = parseVlessInput(rawLink, label);
+          if (!parsedVless.ok) return parsedVless;
+          return { ok: true, item: { ...parsedVless.item, isEnabled } };
+        }
+
+        // Manual VLESS form submission
+        if (pType === "vless") {
+          const uuid = sanitizeProxyToken(String(bodyData?.uuid || ""), 64).toLowerCase();
+          if (!isValidVlessUuid(uuid)) {
+            return { ok: false, error: "معرف UUID غير صالح لعقدة VLESS" };
+          }
+          host = sanitizeProxyToken(host.replace(/^\[|\]$/g, ""), 253);
+          if (!host || isPrivateOrDisallowedHost(host)) {
+            return { ok: false, error: "عنوان خادم VLESS غير صالح أو محظور" };
+          }
+          if (!Number.isFinite(port) || port < 1 || port > 65535) {
+            return { ok: false, error: "منفذ VLESS يجب أن يكون بين 1 و 65535" };
+          }
+          const portInt = Math.floor(port);
+          const networkRaw = sanitizeProxyToken(String(bodyData?.network || "ws"), 24).toLowerCase();
+          const network = ["ws", "tcp", "grpc", "httpupgrade", "xhttp", "h2"].includes(networkRaw) ? networkRaw : "ws";
+          const secRaw = sanitizeProxyToken(String(bodyData?.security || "tls"), 24).toLowerCase();
+          const security = ["tls", "reality", "none"].includes(secRaw) ? secRaw : "tls";
+          const encryption = sanitizeProxyToken(String(bodyData?.encryption || "none"), 32).toLowerCase() || "none";
+          const sni = sanitizeProxyToken(String(bodyData?.sni || ""), 253);
+          const wsHost = sanitizeProxyToken(String(bodyData?.wsHost || sni || ""), 253);
+          let wsPath = sanitizeProxyToken(String(bodyData?.wsPath || "/"), 512) || "/";
+          if (!wsPath.startsWith("/")) wsPath = "/" + wsPath;
+          const flow = sanitizeProxyToken(String(bodyData?.flow || ""), 64);
+          const fingerprint = sanitizeProxyToken(String(bodyData?.fingerprint || ""), 32);
+          const publicKey = sanitizeProxyToken(String(bodyData?.publicKey || ""), 128);
+          const shortId = sanitizeProxyToken(String(bodyData?.shortId || ""), 64);
+          const alpn = sanitizeProxyToken(String(bodyData?.alpn || ""), 128);
+          const finalLabel = sanitizeProxyToken(label || `VLESS • ${sni || host}`, 80);
+          const rawUri = buildCanonicalVlessUri({
+            uuid,
+            host,
+            port: portInt,
+            network,
+            encryption,
+            security,
+            sni,
+            wsHost,
+            wsPath,
+            flow,
+            fingerprint,
+            publicKey,
+            shortId,
+            alpn,
+            label: finalLabel
+          });
+          return {
+            ok: true,
+            item: {
+              label: finalLabel,
+              type: "vless",
+              host,
+              port: portInt,
+              username: "",
+              password: "",
+              vpsUrl: "",
+              uuid,
+              network,
+              security,
+              sni,
+              wsHost,
+              wsPath,
+              encryption,
+              flow,
+              fingerprint,
+              publicKey,
+              shortId,
+              alpn,
+              rawUri,
+              isEnabled
+            }
+          };
+        }
 
         if (rawLink) {
           try {
@@ -20105,7 +20394,7 @@ export default {
               if (qSecret && !u.pathname.toLowerCase().includes("socks")) {
                 return {
                   ok: false,
-                  error: "هذا رابط تيليجرام MTProto (يحمل secret) ولا يدعم تصفح المواقع — استخدم بروكسي SOCKS5 (tg://socks) أو HTTP أو VPS"
+                  error: "هذا رابط تيليجرام MTProto (يحمل secret) ولا يدعم تصفح المواقع — استخدم بروكسي SOCKS5 (tg://socks) أو HTTP أو VLESS أو VPS"
                 };
               }
               if (qHost && qPort > 0) {
@@ -20146,7 +20435,7 @@ export default {
 
         if (!pType || pType === "auto") pType = vpsUrl ? "vps" : "socks5";
         if (pType !== "socks5" && pType !== "http" && pType !== "https" && pType !== "vps") {
-          return { ok: false, error: "نوع البروكسي يجب أن يكون SOCKS5 أو HTTP أو HTTPS أو VPS" };
+          return { ok: false, error: "نوع البروكسي يجب أن يكون VLESS أو SOCKS5 أو HTTP أو HTTPS أو VPS" };
         }
 
         if (pType === "vps") {
@@ -20169,7 +20458,8 @@ export default {
               port: Number(parsedVps.port || (parsedVps.protocol === "https:" ? 443 : 80)),
               username: "",
               password: "",
-              vpsUrl: targetVps
+              vpsUrl: targetVps,
+              isEnabled
             }
           };
         }
@@ -20190,14 +20480,15 @@ export default {
             port: Math.floor(port),
             username,
             password,
-            vpsUrl: ""
+            vpsUrl: "",
+            isEnabled
           }
         };
       };
 
       if (url.pathname === "/api/browser-proxy/active" && method === "GET") {
         const store = await loadBrowserProxyStore();
-        let activeProxy = store.proxies.find((p) => p.id === store.activeId && p.isActive) || null;
+        let activeProxy = store.proxies.find((p) => p.id === store.activeId && p.isActive && p.isEnabled !== false) || null;
         if (!activeProxy) {
           const cfgVps = String((await readAppConfigValue(WEB_PROXY_VPS_CONFIG_KEY).catch(() => "")) || "").trim().replace(/\/+$/, "");
           const vpsFallback = cfgVps || String(env.EXTERNAL_PROXY_URL || "").trim().replace(/\/+$/, "");
@@ -20213,6 +20504,7 @@ export default {
                 username: "",
                 password: "",
                 vpsUrl: vpsFallback,
+                isEnabled: true,
                 isActive: true,
                 lastLatencyMs: 0,
                 lastCheckOk: true,
@@ -20223,9 +20515,32 @@ export default {
             } catch {}
           }
         }
+        // Protect VLESS credentials: only expose full VLESS node details to authenticated users
+        if (activeProxy && activeProxy.type === "vless") {
+          const auth = await getAuthUser();
+          if (!auth) {
+            return json({
+              configured: false,
+              authRequired: true,
+              proxy: null
+            });
+          }
+        }
         return json({
           configured: Boolean(activeProxy),
           proxy: activeProxy
+        });
+      }
+
+      if (url.pathname === "/api/browser-proxy/vless-nodes" && method === "GET") {
+        const auth = await getAuthUser();
+        if (!auth) return json({ error: "يجب تسجيل الدخول للوصول إلى عقد توراي" }, 401);
+        const store = await loadBrowserProxyStore();
+        const nodes = store.proxies.filter((p) => p.type === "vless" && p.isEnabled !== false);
+        return json({
+          success: true,
+          activeId: store.activeId,
+          nodes
         });
       }
 
@@ -20442,7 +20757,31 @@ export default {
         if (activeFlag && (!id || !store.proxies.some((p) => p.id === id))) {
           return json({ error: "البروكسي غير موجود" }, 404);
         }
+        if (activeFlag) {
+          store.proxies = store.proxies.map((p) => (p.id === id ? { ...p, isEnabled: true, updatedAt: Date.now() } : p));
+        }
         const nextActiveId = activeFlag ? id : "";
+        await saveBrowserProxyStore(store.proxies, nextActiveId);
+        const updatedStore = await loadBrowserProxyStore();
+        return json({ success: true, proxies: updatedStore.proxies, activeId: updatedStore.activeId });
+      }
+
+      if (url.pathname === "/api/admin/proxies/toggle" && method === "POST") {
+        const auth = await getAuthUser();
+        const adminCheck = await checkAdminAuthorized(auth);
+        if (!adminCheck.allowed) return json({ error: "غير مصرح - مخصص لمدير النظام فقط" }, 403);
+        const bodyData: any = await request.json().catch(() => ({}));
+        const id = String(bodyData?.id || "").trim();
+        const isEnabled = bodyData?.isEnabled !== false;
+        const store = await loadBrowserProxyStore();
+        if (!id || !store.proxies.some((p) => p.id === id)) {
+          return json({ error: "العقدة غير موجودة" }, 404);
+        }
+        const now = Date.now();
+        store.proxies = store.proxies.map((p) => (p.id === id ? { ...p, isEnabled, updatedAt: now } : p));
+        const nextActiveId = !isEnabled && store.activeId === id
+          ? (store.proxies.find((p) => p.isEnabled !== false && p.id !== id)?.id || "")
+          : store.activeId;
         await saveBrowserProxyStore(store.proxies, nextActiveId);
         const updatedStore = await loadBrowserProxyStore();
         return json({ success: true, proxies: updatedStore.proxies, activeId: updatedStore.activeId });
@@ -20489,6 +20828,10 @@ export default {
                 detail = pRes ? `الخادم متصل لكن التمرير فشل (HTTP ${pRes.status})` : "الخادم متصل لكن تمرير المواقع انتهت مهلته";
               }
             }
+          } else if (target.type === "vless") {
+            requiresDeviceTest = true;
+            ok = false;
+            detail = "فحص نفق VLESS (توراي) الفعلي يتم مباشرة من الجهاز عبر مصافحة TLS + WebSocket + VLESS v0";
           } else {
             requiresDeviceTest = true;
             ok = false;
